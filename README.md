@@ -45,7 +45,7 @@
 ## 二、 目录架构
 
 ```
-daily/
+dsh-qchain/
 ├── SKILL.md                        # 高阶技能操作指南
 ├── README.md                       # 本白皮书
 ├── USER_GUIDE.md                   # 详细操作指南
@@ -60,18 +60,24 @@ daily/
 │       ├── human_nodes.py          # Phase 0 人机断点
 │       ├── init_nodes.py           # T0 脚手架初始化
 │       ├── mapping_nodes.py        # T1 三张映射表与材料索引
+│       ├── agent_nodes.py          # 认知工位调度与快照比对
+│       ├── agent_evidence.py       # 派发证据台账核验（零信任）
 │       ├── section_nodes.py        # T2 逐节切片任务与 main.tex 装配
+│       ├── section_batch_nodes.py  # T2 批量派发（多小节合并请求）
+│       ├── semantic_nodes.py       # T4 语义审读（BRIDGE/EXTENSION 裁决）
+│       ├── fast_mapping_nodes.py   # faithful_fast 执行图：轻量 T1
+│       ├── fast_review_nodes.py    # faithful_fast 执行图：轻量审读
 │       ├── shuffle_nodes.py        # T2 末段：全部题目制成后选择题选项随机打乱
 │       ├── build_nodes.py          # T3 编号/对话检查与 XeLaTeX 双源编译
+│       ├── t4_review_batch_nodes.py# T4 审读批处理与人工复核收口
 │       ├── delivery_nodes.py       # T4 审读包、教学验收与 deliver 原子发布
-│       ├── repair_nodes.py         # 定点小节返修回路
-│       └── agent_nodes.py          # 认知工位调度与快照比对
-├── scripts/                        # 原 13+ 核心构建与检查脚本
+│       └── repair_nodes.py         # 定点小节返修回路
+├── scripts/                        # 44 个核心构建与检查脚本
+│   └── (test_*.py / test_*.mjs)    # 单元与集成测试套件（pytest + node --test）
 ├── templates/                      # LaTeX 模板、YAML 配置与课堂文档
 ├── prompts/                        # 子 Agent 提示词模板
 ├── references/                     # 生产规范与宏接口协议
-├── examples/                       # 历史案例
-└── tests/                          # 单元与集成测试套件
+└── examples/                       # 历史案例
 ```
 
 ---
@@ -131,5 +137,9 @@ agent_dispatch:
 
 ### 2. 运行测试
 ```powershell
-python -m unittest tests/test_langgraph_pipeline.py
+# Python 全量测试套件（pytest；scripts/ 与 workflow/ 下所有 test_*.py）
+python -X utf8 -m pytest scripts workflow -q
+
+# Node 测试（dispatch 运行时 / path_safety 同步对 / 策略引擎等 6 个 .mjs）
+node --test scripts/test_dispatch_runtime.mjs scripts/test_path_safety.mjs scripts/test_policy_engine.mjs scripts/test_attempts_ledger.mjs scripts/test_atomics.mjs scripts/test_jsonl_stream.mjs
 ```

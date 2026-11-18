@@ -172,6 +172,34 @@ class RecoveryTest(unittest.TestCase):
         self.assertIn("retry_gate", kinds)
         self.assertIn("relax_budget", kinds)
 
+    # -- REC-09 ----------------------------------------------------------
+    def test_reroute_to_actually_routes_to_target(self):
+        """正向效果断言：有效目标必须真的改道（历史 bug：改道指令被静默吞掉）。
+
+        recovery 写入 stage=ROUTED + reroute_target 后，图必须从 as_node
+        出边续跑进目标节点——ledger["next"] 是 get_state 的真实 oracle，
+        曾一直如实记录 ["t3_checks"] 而没人看。
+        """
+        led = self._recover(action="reroute_to", target="t4_make_review_pack",
+                             reason="跳过 T3 重跑，直接重做验收包")
+        self.assertTrue(led["applied"])
+        self.assertEqual(led["next"], ["t4_make_review_pack"])
+        st = self._state()
+        self.assertEqual(st.get("stage"), "ROUTED")
+        self.assertEqual(st.get("reroute_target"), "t4_make_review_pack")
+
+        # 另一目标：repair_deterministic 也要走对
+        self._seed({})
+        led2 = self._recover(action="reroute_to", target="repair_deterministic",
+                             reason="改走确定性修复")
+        self.assertEqual(led2["next"], ["repair_deterministic"])
+
+        # 子串防误撤回归：dsp-1 不得认领 dsp-12.json
+        self._seed({})
+        with self.assertRaises(rec.RecoveryError):
+            self._recover(action="abandon_dispatch", dispatch_id="dsp-1",
+                          reason="必须是精确 id 匹配")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

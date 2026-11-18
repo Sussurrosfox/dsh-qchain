@@ -101,8 +101,8 @@
 
 ## 5. 已知残留
 
-- `workflow/execution_policy.py:54` 的 `IMPLEMENTED_GRAPH_VERSIONS` 仍只列 `legacy-v1`（过时展示元数据，
-  不影响图选择；卡 18 写域不含该文件）。
+- ~~`workflow/execution_policy.py:54` 的 `IMPLEMENTED_GRAPH_VERSIONS` 仍只列 `legacy-v1`~~
+  （已修：faithful-fast-v1 已接通并登记；本条保留为修复记录）。
 - `templates/config.yaml` 注释块仍写"3 节精炼自足体系 / 强制 4~7 问"（不在卡 18 写域）。
 - `repair-plan/tasks/22.md` 的锚点清单未包含 `workflow/nodes/fast_review_nodes.py`（该卡已记录，待方案目录维护者更新）。
 - 失败回滚的真实生产演练需真人授权；本包已提供命令序列与隔离副本证据。

@@ -1,8 +1,8 @@
 """edges.py — Conditional routing logic for Shrink Courseware Pipeline.
 """
 
-from typing import Literal
 from langgraph.graph import END
+
 from .state import ShrinkCoursewareState
 
 #: 卡15：faithful_fast（轻量图）执行档位标识——决定「完成」判据与 T3 门禁分层
@@ -181,6 +181,10 @@ def route_after_section_check(state: ShrinkCoursewareState) -> str:
     # Check if there are still pending sections
     # reused/skipped（audit §12.4 工作集外的复用/跳过节）是终态：
     # 不视为 pending，否则工作集全终态时 plan→submit 无限循环。
+    # 缺省 ["sec1"]（而非 []）：expected_sections 缺失只发生在腐坏/旧检查点，
+    # 假定仍有 pending 会把图导回 t2_plan_dispatch 重规划——自愈；缺省 []
+    # 会误判「全部完成」直接 assemble 空工作集。与 route_after_repair_await
+    # 的 [] 缺省**有意不同**（那边 [] 引导全量 t3_checks 自愈）。
     expected = state.get("expected_sections", ["sec1"])
     statuses = state.get("section_statuses", {})
     done = ("checked", "accepted", "reused", "skipped")
@@ -205,6 +209,27 @@ def route_after_assemble(state: ShrinkCoursewareState) -> str:
 def route_after_shuffle(state: ShrinkCoursewareState) -> str:
     if state.get("stage") == "HALTED":
         return END
+    # 恢复动作 reroute_to（pdstate recover）：reroute_target 只由 recovery 写入、
+    # 只在 stage=="ROUTED" 时消费一次——目标节点跑完必然把 stage 推进到
+    # 别处（T3_CHECKED/REPAIR_LOOP/HALTED 等），"ROUTED" 不会在图内复现，
+    # 因此无需担心返修环重新经过本路由时误触发旧改道指令。
+    # 返回**只写字面量**（ROUTE-02 契约：路由返回值必须静态可枚举）；
+    # 字面量集与 recovery.REROUTE_TARGETS 的一致性由
+    # test_route_coverage 的 REC-10 漂移守卫锁定，改一处不改另一处会直接红。
+    if state.get("stage") == "ROUTED":
+        target = state.get("reroute_target")
+        if target == "t1_request_source_audit":
+            return "t1_request_source_audit"
+        if target == "t2_submit_and_check_sections":
+            return "t2_submit_and_check_sections"
+        if target == "t3_checks":
+            return "t3_checks"
+        if target == "t3_build":
+            return "t3_build"
+        if target == "t4_make_review_pack":
+            return "t4_make_review_pack"
+        if target == "repair_deterministic":
+            return "repair_deterministic"
     if state.get("routing_action") == "REPAIR_SECTION":
         return "repair_section"
     return "t3_checks"
@@ -340,6 +365,10 @@ def route_after_repair_await(state: ShrinkCoursewareState) -> str:
     if state.get("stage") == "T3_CHECKS_PENDING":
         return "t3_checks"
     repair_target = state.get("repair_target")
+    # 缺省 []（而非 ["sec1"]）：expected_sections 缺失=腐坏/旧检查点，
+    # 此时把任意 repair_target 判为「不在预期集」→ 全量 t3_checks 自愈。
+    # 与 route_after_section_check 的 ["sec1"] 缺省**有意不同**（那边
+    # ["sec1"] 把图导回重规划自愈）。
     expected = state.get("expected_sections", [])
     if repair_target and repair_target not in expected:
         return "t3_checks"

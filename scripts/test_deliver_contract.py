@@ -24,7 +24,6 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import build  # noqa: E402
 import deliver  # noqa: E402
 
 # 这些脚本的判定结果依赖输出格式；deliver 必须把 {fmt} 显式传下去

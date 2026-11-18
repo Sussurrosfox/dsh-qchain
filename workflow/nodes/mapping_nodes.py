@@ -26,7 +26,7 @@ import os
 import re
 import sys
 from typing import Dict, Any, List, Optional, Tuple
-from ..state import ShrinkCoursewareState, GateReport
+from ..state import ShrinkCoursewareState
 from ..adapters.script_runner import ScriptRunner
 from ..adapters.artifact_cache import ArtifactCache, config_digest, prompt_version
 from .agent_nodes import build_request, write_request_file, run_dispatch

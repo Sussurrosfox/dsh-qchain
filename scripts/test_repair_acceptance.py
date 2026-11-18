@@ -28,7 +28,6 @@ E2E-05 总验收含 C12 三层并发（L1/L2/L3）与未完成项；调用数下
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys

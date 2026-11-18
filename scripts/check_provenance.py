@@ -118,6 +118,12 @@ def _load_json(path):
 
 
 def _sha256_file(path):
+    """尽力而为口径：缺失/读失败返回 None（provenance 校验不得因单个
+    文件被占用而整门崩溃，None 走各调用点的缺失分支）。
+
+    m4：与 evidence.sha256_file 语义**有意不同**（后者缺失返回 None 但
+    读中失败会抛），不得盲目合并。
+    """
     if not path or not os.path.isfile(path):
         return None
     h = hashlib.sha256()

@@ -429,7 +429,11 @@ def check_pedagogy_slice(name, text, problems, warnings, policy=None):
             "%s: 核心定理切片缺少具体数值/低阶特例算例演练（全篇均为抽象字母参数），严重缺失算例先行认知脚手架！核心大定理推导前必须配置具体数值或低阶特例验算。"
             % name
         )
-    elif not RE_NUMERIC_EXAMPLE.search(text):
+    elif not has_numeric:
+        # m3：统一用 has_numeric 判定。旧实现在此用
+        # not RE_NUMERIC_EXAMPLE.search(text)——has_numeric 经"算例
+        # 关键词+数字"通道为真时，核心切片分支放行、本分支却照样告警，
+        # 两个出口对同一文本给出互相矛盾的判定。
         warnings.append(
             "%s: 切片缺少具体数值/坐标演练算例（全篇均为抽象字母参数），缺乏算例先行脚手架，建议增加一道包含具体整数坐标或数值三角形边长的代入演练题"
             % name
@@ -442,8 +446,10 @@ def scan_project_pedagogy(workdir, policy=None):
     """扫描项目各切片教学语义。"""
     inputs = check_numbering.sec_inputs(workdir)
     if inputs is None:
+        # 模板文件不是内容切片，退化路径同样排除（与 check_numbering 同口径）
         inputs = sorted((f for f in os.listdir(workdir)
-                         if re.fullmatch(r"sec.*\.tex", f)),
+                         if re.fullmatch(r"sec.*\.tex", f)
+                         and f != "sec_template.tex"),
                         key=check_numbering.sec_key)
     files = [f for f in inputs if os.path.exists(os.path.join(workdir, f))]
     problems = []
@@ -452,11 +458,19 @@ def scan_project_pedagogy(workdir, policy=None):
     for f in files:
         path = os.path.join(workdir, f)
         try:
-            with open(path, encoding="utf-8", errors="replace") as fp:
-                txt = fp.read()
+            with open(path, encoding="utf-8-sig", errors="replace") as fp:
+                raw = fp.read()
         except OSError as e:
             problems.append("%s: 无法读取切片: %s" % (f, e))
             continue
+        # H3：按行剥注释后再检（行数保持 1:1，行号不变）。注释掉的
+        # \fillin / solution / knowledgebox 是被作者废弃的草稿，不是
+        # 教学动作——旧实现按原始全文扫描，注释行照样抵消"缺失知识框/
+        # 缺失填空/剧透包办"判定，作者用一行注释就能绕过整门教学语义
+        # 门禁（tex2cards 侧一直走 mask_comments，两侧口径也对齐了）。
+        txt = "\n".join(
+            check_numbering.strip_comment(ln).rstrip("\n")
+            for ln in raw.splitlines())
         kb_n, mk_n = check_pedagogy_slice(f, txt, problems, warnings, policy=policy)
         stats[f] = {"knowledgebox_count": kb_n, "microknowledge_count": mk_n}
     return files, problems, warnings, stats

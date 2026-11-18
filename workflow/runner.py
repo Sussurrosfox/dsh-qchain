@@ -299,7 +299,7 @@ def main():
     parser.add_argument("--reuse-thread", action="store_true",
                         help="允许 --run 复用已有检查点的 thread_id（默认拒绝，防状态串线）")
     parser.add_argument("--execution-profile", choices=["legacy", "faithful_fast"], default=None,
-                        help="执行策略：legacy(默认，旧图) | faithful_fast(轻量图；接通前显式报未实现)。"
+                        help="执行策略：legacy(默认，旧图) | faithful_fast(轻量执行图，已接通)。"
                              "内容策略 content_policy 不决定执行图；--resume 时以检查点冻结版本为准，"
                              "本参数不得覆盖已冻结值")
 
@@ -401,11 +401,12 @@ def main():
     if args.resume:
         # 从检查点读取此前已确认的 user_spec 作为基底，仅用显式传入的
         # 参数覆盖对应字段，避免 CLI 缺省值把真人确认的配置静默降级。
+        # 不编译图：read_frozen_execution 直读 channel_values（此前无版本
+        # 参数编译 legacy 图读状态，fast 会话时图版本错配且白编译一遍）。
         prior_spec = {}
         try:
-            snapshot = get_graph(db_path).get_state(
-                {"configurable": {"thread_id": args.thread_id}})
-            prior = (snapshot.values or {}).get("user_spec") or {}
+            prior = read_frozen_execution(
+                db_path, thread_id=args.thread_id).get("user_spec") or {}
             if isinstance(prior, dict):
                 prior_spec = dict(prior)
         except Exception:

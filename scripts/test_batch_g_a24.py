@@ -20,9 +20,6 @@
   - ``content_digest``（源内容摘要）校验照旧，不受本修复影响；
   - 没登记内容身份的旧记录仍然硬失败（fail-close），不会被自动放行。
 """
-import copy
-import hashlib
-import json
 import os
 import re
 import sys

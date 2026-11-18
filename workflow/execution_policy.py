@@ -22,7 +22,7 @@ import hashlib
 import json
 import os
 import re
-from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, Mapping, Optional
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -49,9 +49,10 @@ GRAPH_VERSION_TO_PROFILE = {
     GRAPH_VERSION_FAST: FAST_PROFILE,
 }
 
-#: 已真正实现（可运行）的执行图版本；faithful-fast-v1 目前只登记版本与显式
-#: 未实现报错，节点由后续轻量图任务接通 —— 绝不静默回退 legacy。
-IMPLEMENTED_GRAPH_VERSIONS = (GRAPH_VERSION_LEGACY,)
+#: 已真正实现（可运行）的执行图版本。卡15 起 faithful-fast-v1 已由
+#: create_graph_for_version 真正编译（graph.py），未知版本显式报错、
+#: 绝不静默回退 legacy。本元数据展示给 Phase 0 真人，必须与实现同步。
+IMPLEMENTED_GRAPH_VERSIONS = (GRAPH_VERSION_LEGACY, GRAPH_VERSION_FAST)
 
 #: C1 新增扁平配置键的工程初始值（faithful_fast 建议值，不是已验证最佳值）
 EXECUTION_DEFAULTS = {

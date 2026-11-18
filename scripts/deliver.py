@@ -893,9 +893,13 @@ def main():
             blockers.append("compare_versions.py 有疑似答案项待复核，但缺少 .pd/review-notes.json")
         else:
             cmp_sha = evidence.sha256_file(os.path.join(rdir, "compare.json"))
-            for p in evidence.validate_review_notes(notes_json, cmp_rep, cmp_sha, digest,
-                                                  pdf_sha256=pdf_sha if fmt in ("pdf", "both") else None,
-                                                  html_sha256=html_sha if fmt in ("html", "both") else None):
+            for p in evidence.validate_review_notes(
+                    notes_json, cmp_rep, cmp_sha, digest,
+                    pdf_sha256=pdf_sha if fmt in ("pdf", "both") else None,
+                    html_sha256=html_sha if fmt in ("html", "both") else None,
+                    html_content_sha256=html_content_sha
+                    if fmt in ("html", "both") else None,
+                    warnings=a24_warnings):
                 blockers.append(p)
 
     # 材料链核对

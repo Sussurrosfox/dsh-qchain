@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-TOOL_VERSION = "1.3"
+TOOL_VERSION = "1.4"
 r"""
 check_render.py — 渲染质量门禁（防“乱码 / 选项空白”复发，qchain 专用）
 
@@ -26,8 +26,10 @@ check_render.py — 渲染质量门禁（防“乱码 / 选项空白”复发，
      TikZ 必须栅格化为 PNG 经 \includegraphics 进 sec*.tex，HTML 中出现
      原始 tikz 源码永远是泄漏，命中即 FAIL
   H3 数学段完整性：每个 <span class="qc-math"> 内 $ 定界符成对且非空
-  H4 选项汉字守恒：sec*.tex 中 \fillin 选项/答案里的汉字必须原样出现在
-     HTML 选项按钮与 PDF 文本中（防止被 \ensuremath 吞掉或渲染留白）
+  H4 选项汉字守恒（逐版本，v1.4）：sec*.tex 中 \fillin 选项里的汉字必须
+     原样出现在每一个版本的 HTML 选项按钮中（两版渲染同样的按钮组，
+     单版本丢字不再被并集掩盖）；PDF 侧选项同样逐版本守恒，答案汉字
+     按双版并集判（答案按设计仅教师版渲染，防止 \ensuremath 吞字留白）
   H5 KaTeX 自足：HTML 不得引用外网 CDN；katex/ 本地资源齐备
   H6 数学宏白名单：.qc-math 内的 \命令必须落在 KaTeX 支持集合内
      （否则浏览器里 KaTeX 报错、公式变红/不渲染）
@@ -47,7 +49,6 @@ check_render.py — 渲染质量门禁（防“乱码 / 选项空白”复发，
 """
 import argparse
 import collections
-import io
 import json
 import os
 import re
@@ -62,7 +63,6 @@ import evidence  # noqa: E402
 import math_fragments  # noqa: E402
 
 try:
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import tex2cards  # noqa: E402
     _HAVE_TEX2CARDS = True
 except Exception:  # pragma: no cover - 退化路径仍可跑 HTML/PDF 静态检查
@@ -218,16 +218,31 @@ def scan_optional(text, pos):
 
 
 def collect_sec_fillin(workdir):
-    r"""从 sec*.tex 汇总 \fillin 的可选参数（答案 + 选项）。"""
+    r"""从内容切片汇总 \fillin 的可选参数（答案 + 选项）。
+
+    切片清单与注释口径与牌组构建方 tex2cards 完全一致：
+    * 文件列表 = tex2cards.sec_inputs（main.tex \input 顺序；无 main.tex
+      时按编号排序并排除 sec_template.tex）。此前自带的
+      ``re.fullmatch(r"sec[0-9A-Za-z_-]*\.tex")`` 与牌组方口径漂移，
+      “sec 附录.tex” 这类合法切片会被漏扫，槽位/选项守恒对账凭空
+      少计源侧数量，制造 RENDER_SLOT_LOST 假报；
+    * 正文 = mask_comments 后的文本——注释掉的 \fillin 不再计入
+      （牌组侧走同一口径，此处不剥注释会把幽灵槽位记进 n_fillin，
+      同样是 RENDER_SLOT_LOST 假阳性）；
+    * 选项切分与 tex2cards._convert_fillin 同口径（``o.strip()`` 但
+      不过滤空项）：源里 [a/b/] 的空选项本就该被 check_numbering
+      报“选项存在空项”，而牌组侧确实会渲染出一个空按钮——本门禁
+      只须与渲染结果数量对齐，过滤空项反而造成
+      RENDER_OPTION_LOST 假报。
+    """
     ans_all, opt_all, n = [], [], 0
     if not (_HAVE_TEX2CARDS and _HAVE_NUMBERING):
         return ans_all, opt_all, n
-    for name in sorted(os.listdir(workdir)):
-        if not re.fullmatch(r"sec[0-9A-Za-z_-]*\.tex", name):
+    for name in tex2cards.sec_inputs(workdir):
+        raw = read(os.path.join(workdir, name))
+        if raw is None:
             continue
-        if name == "sec_template.tex":
-            continue
-        text = read(os.path.join(workdir, name)) or ""
+        text = "\n".join(tex2cards.mask_comments(raw.splitlines()))
         for m in RE_FILLIN.finditer(text):
             ans, _w, opts, _k = scan_optional(text, m.end())
             n += 1
@@ -235,9 +250,9 @@ def collect_sec_fillin(workdir):
                 ans_all.append(ans)
             if opts:
                 # 与 tex2cards._convert_fillin 同口径：顶层 / 切分，
-                # \frac{1}{2}、$...$ 内的斜杠不是选项分隔
-                opt_all.extend(p for p in check_numbering.split_options(
-                    opts, "/") if p.strip())
+                # \frac{1}{2}、$...$ 内的斜杠不是选项分隔；空项保留
+                opt_all.extend(
+                    o.strip() for o in check_numbering.split_options(opts, "/"))
     return ans_all, opt_all, n
 
 
@@ -306,7 +321,17 @@ def main(argv=None):
     evidence_blob = {"format": fmt}
 
     ans_sec, opts_sec, n_fillin = collect_sec_fillin(workdir)
-    cjk_fillin = set(RE_CJK.findall("".join(ans_sec + opts_sec)))
+    # M7：答案与选项分开建账。渲染设计中二者去向不同——
+    #   * 选项按钮：学生/教师两版 HTML 都渲染（tex2cards：学生版可见形态
+    #     = 下划线空位 + 选项按钮组），须逐版本守恒；
+    #   * 答案文本：HTML 两版都不渲染（正确性以 data-correct 标记，见
+    #     tex2cards._convert_fillin docstring）；PDF 侧仅教师版把答案画在
+    #     空线下（templates/header.tex 教师分支），学生版只画空线——故
+    #     PDF 答案按双版并集判。旧实现对答案+选项一锅并集比对，
+    #     单版本丢失被另一版本掩盖。
+    cjk_ans = set(RE_CJK.findall("".join(ans_sec)))
+    cjk_opts = set(RE_CJK.findall("".join(opts_sec)))
+    cjk_fillin = cjk_ans | cjk_opts
     evidence_blob["sec_fillin_count"] = n_fillin
     evidence_blob["sec_option_count"] = len(opts_sec)
     evidence_blob["cjk_in_fillin"] = "".join(sorted(cjk_fillin))
@@ -330,7 +355,9 @@ def main(argv=None):
         notes.append("未发现 *.pdf（format=%s），跳过 PDF 检查" % fmt)
 
     # ---------------- HTML 检查 ----------------
-    html_cjk_buttons = set()
+    # M7：逐版本建账——每个版本自己的选项按钮汉字集（学生/教师两版都
+    # 渲染同样的按钮组，单版本丢字不再被另一版本并集掩盖）。
+    html_cjk_buttons = {}
     html_buttons_total = 0
     math_fragments_all = []
     for version in ("student", "teacher"):
@@ -383,11 +410,13 @@ def main(argv=None):
                             % (name, ", ".join(sorted(bad_macros)[:12])))
         evidence_blob.setdefault("math_spans", {})[version] = len(spans)
 
-        # H4 选项汉字守恒（HTML 侧）
+        # H4 选项汉字守恒（HTML 侧，逐版本）
         btns = RE_BUTTON.findall(html)
         html_buttons_total += len(btns)
+        vset = set()
         for b in btns:
-            html_cjk_buttons |= set(RE_CJK.findall(strip_tags(b)))
+            vset |= set(RE_CJK.findall(strip_tags(b)))
+        html_cjk_buttons[version] = vset
         if opts_sec and len(btns) < len(opts_sec):
             problems.append("%s: 选项按钮 %d 个少于源级选项 %d 个（选项丢失）"
                             % (name, len(btns), len(opts_sec)))
@@ -456,10 +485,17 @@ def main(argv=None):
             "status": "ok", "total": 0, "checked": 0, "failed": 0,
             "engine_version": None, "engine": None, "failures": [],
             "env_error": None}
-    if check_html and opts_sec and (cjk_fillin - html_cjk_buttons):
-        problems.append("HTML 选项丢失汉字：%s（\\ensuremath 强制数学模式会吞掉"
-                        "汉字，须以 \\text{} 包裹）"
-                        % "".join(sorted(cjk_fillin - html_cjk_buttons)))
+    # H4 收口（M7）：选项按钮两版同样渲染，逐版本判缺——单版本丢字
+    # 立即失败，不再由另一版本的并集掩盖。答案文本不参与 HTML 判定
+    # （两版按设计都不渲染答案文本，见 collect_sec_fillin 的口径说明）。
+    if check_html:
+        for version, btn_cjk in html_cjk_buttons.items():
+            missing = cjk_opts - btn_cjk
+            if missing:
+                problems.append(
+                    "%s.html: 选项按钮丢失汉字：%s（\\ensuremath 强制数学模式"
+                    "会吞掉汉字，须以 \\text{} 包裹）"
+                    % (version, "".join(sorted(missing))))
 
     # ---------------- H7 cards.json 槽位守恒 ----------------
     # 牌组层对账：cards.json 是学生/教师两版 HTML 的共同数据源，槽位数必须
@@ -490,7 +526,9 @@ def main(argv=None):
                              % (n_slots_deck, n_opts_deck))
 
     # ---------------- PDF 检查 ----------------
-    pdf_cjk = set()
+    # M7：逐版本建账——pdf_cjk[version] 只在该版 PDF 实际解析成功后
+    # 填充（文件缺失/PyMuPDF 不可用的版本不参与判定，避免假报）。
+    pdf_cjk = {}
     if check_pdf:
         for version in ("student", "teacher"):
             log = read(os.path.join(workdir, version + ".log"))
@@ -547,7 +585,7 @@ def main(argv=None):
                 if empty_paren:
                     problems.append("%s.pdf: 存在 %d 处空选项组 （）（选项/答案成片"
                                     "空白）" % (version, empty_paren))
-                pdf_cjk |= set(RE_CJK.findall(text))
+                pdf_cjk[version] = set(RE_CJK.findall(text))
                 evidence_blob.setdefault("pdf", {})[version] = {
                     "pages": pages, "chars": len(text), "bad_glyphs": bad,
                     "empty_option_groups": empty_paren}
@@ -557,9 +595,23 @@ def main(argv=None):
                 notes.append("PyMuPDF 不可用，跳过 %s.pdf 文本级检查"
                              "（P1 日志缺字检查仍生效）" % version)
 
-        if cjk_fillin and (cjk_fillin - pdf_cjk):
-            problems.append("PDF 文本丢失 \\fillin 汉字：%s（答案/选项空白）"
-                            % "".join(sorted(cjk_fillin - pdf_cjk)))
+        # P 侧守恒收口（M7）：选项两版都渲染（学生版 \fillin 画空线 +
+        # （选项1/…）候选组，教师版同样带选项），逐版本判缺；答案只在
+        # 教师版画进空线，按双版并集判总丢失。
+        for version, vcjk in pdf_cjk.items():
+            missing_opts = cjk_opts - vcjk
+            if missing_opts:
+                problems.append(
+                    "%s.pdf 文本丢失 \\fillin 选项汉字：%s（选项/答案空白）"
+                    % (version, "".join(sorted(missing_opts))))
+        if cjk_ans and pdf_cjk:
+            union_cjk = set().union(*pdf_cjk.values())
+            missing_ans = cjk_ans - union_cjk
+            if missing_ans:
+                problems.append(
+                    "PDF 文本丢失 \\fillin 答案汉字：%s（教师版应把答案画在"
+                    "空线下，见 templates/header.tex 教师分支）"
+                    % "".join(sorted(missing_ans)))
 
     report = {"schema_version": evidence.SCHEMA_VERSION,
               "tool": "check_render.py", "tool_version": TOOL_VERSION,

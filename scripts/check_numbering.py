@@ -258,9 +258,18 @@ def split_options(text, sep="/"):
 
     A17：第 2 条是补上的。原来只保护 {}，导致 [0,\pi/2] 被切成
     "[0,\pi" 与 "2]" 两段，参考答案比对必然失败（误报「不在选项中」）。
+
+    M10：sep="/" 时全角 "／" 同权作为顶层分隔符。渲染层（compare_versions
+    A23 / render_smoke.OPTION_GROUP_RE）历来把 （甲／乙／丙）与 (甲/乙/丙)
+    视为同一形态；解析层若只认半角，LLM 写出的全角分隔选项会被当成单个
+    选项——「选项不足 3 个」假报 + HTML 渲出一颗巨型按钮。半角仍是唯一
+    权威出稿格式（shuffle_options 出稿即半角），全角只作入稿兼容。
     """
     if text is None:
         return []
+    seps = {sep}
+    if sep == "/":
+        seps.add("／")
     items = []
     buf = []
     brace_depth = 0
@@ -293,7 +302,7 @@ def split_options(text, sep="/"):
             if bracket_depth > 0:
                 bracket_depth -= 1
             buf.append(c)
-        elif c == sep and brace_depth == 0 and bracket_depth == 0:
+        elif c in seps and brace_depth == 0 and bracket_depth == 0:
             items.append("".join(buf))
             buf = []
         else:
@@ -365,7 +374,12 @@ def check_file(workdir, name, problems, warnings, qid_seen):
     with open(path, encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
 
-    text = "\n".join(strip_comment(l) for l in lines)
+    # H2（幽灵换行）：readlines 的行自带尾随 \n，strip_comment 保留它；
+    # 直接 join("\n") 会给每行再叠一个换行——行号换算
+    # text.count("\n", 0, pos)+1 全部错位（≈2N-1），门禁报的 sec:N 行号
+    # 与真实文件对不上，返修指引指错行。先 rstrip("\n") 再 join，
+    # 保证 N 行文本恰含 N-1 个换行、行号与文件一一对齐。
+    text = "\n".join(strip_comment(ln).rstrip("\n") for ln in lines)
     n_series = len(SERIES.findall(text))
     n_resume = len(RESUME.findall(text))
     has_probchain = "\\begin{probchain}" in text
@@ -528,8 +542,12 @@ def check_file(workdir, name, problems, warnings, qid_seen):
     has_microknowledge = any(not any(a <= m.start() < b for a, b in teacher_spans)
                              for m in re.finditer(r"\\begin\{microknowledge\}", text))
     if not has_knowledgebox:
+        # m2 文案对齐：本门禁只校验「学生可见区存在 knowledgebox」（存在性
+        # 硬底线，不受 advisory 影响）；节末位置/闭合性/题链次序由
+        # check_pedagogy 的 placement 检查把关。旧文案自称"节末"但本检查
+        # 并不判位置——返修方按文案找错位会修错方向。
         problems.append(
-            "%s: 缺失章节末知识总结框（每节末必须包含 \\begin{knowledgebox}[本节结论]...\\end{knowledgebox}，用于自学闭环与定理提炼）"
+            "%s: 缺失章节末知识总结框（学生可见区必须包含 \\begin{knowledgebox}...\\end{knowledgebox}；本门禁只判存在性，节末位置与闭合性由 check_pedagogy 门禁把关）"
             % name)
     if not has_microknowledge:
         problems.append(
@@ -561,7 +579,7 @@ def _scan_included_forbidden(workdir, name, seen, problems):
         return
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            text = "\n".join(strip_comment(l) for l in f)
+            text = "\n".join(strip_comment(ln).rstrip("\n") for ln in f)
     except OSError:
         return
     base = os.path.basename(name)
@@ -652,8 +670,10 @@ def main():
     if inputs is None:
         print("[check_numbering] 未发现 main.tex，退化为文件名排序（"
               "无法检查装配完整性）。")
+        # 模板文件不是内容切片，退化路径同样排除（与下方 on_disk 同口径）
         inputs = sorted((f for f in os.listdir(workdir)
-                         if re.fullmatch(r"sec.*\.tex", f)), key=sec_key)
+                         if re.fullmatch(r"sec.*\.tex", f)
+                         and f != "sec_template.tex"), key=sec_key)
     else:
         # ---- 装配完整性检查 ----
         on_disk = {f for f in os.listdir(workdir)

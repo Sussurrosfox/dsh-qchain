@@ -72,12 +72,14 @@ RE_SEC_TEX = re.compile(r"^sec[0-9A-Za-z_-]+\.tex$")
 RE_BEGIN_ENV = re.compile(r"\\begin\{(microknowledge|knowledgebox|solution)\}")
 RE_END_ENV = re.compile(r"\\end\{(microknowledge|knowledgebox|solution)\}")
 
-#: 第 8 项资产守恒对账：图形类（\includegraphics / \begin{tikzcd} /
-#: \begin{tikzpicture}，精确环境名，tikzcd 不会误匹配 tikzpicture，
-#: 反之亦然——花括号闭界定）；tikz 栅格化为 PNG 后在产物侧表现为
-#: \includegraphics，源/产物两侧同口径计入同一图形类。
+#: 第 8 项资产守恒对账：图形类（\includegraphics / \includegraphics* /
+#: \begin{tikzcd} / \begin{tikzpicture}，精确环境名，tikzcd 不会误匹配
+#: tikzpicture，反之亦然——花括号闭界定）；tikz 栅格化为 PNG 后在产物
+#: 侧表现为 \includegraphics，源/产物两侧同口径计入同一图形类。
+#: \*? 吸收星号形式；(?=\s*[\[{]) 前瞻容忍 \includegraphics {x} 的
+#: 命令名后空白（LaTeX 合法写法，此前漏计为产物侧缺资产）。
 RE_ASSET_FIGURE = re.compile(
-    r"\\includegraphics(?=[\[{])|\\begin\{(?:tikzcd|tikzpicture)\}")
+    r"\\includegraphics\*?(?=\s*[\[{])|\\begin\{(?:tikzcd|tikzpicture)\}")
 #: 表格类资产：\begin{tabular} / \begin{tabular*}（不含 array/tabularx）。
 RE_ASSET_TABLE = re.compile(r"\\begin\{tabular\*?\}")
 #: A20：显式资产豁免锚点。 prompts/subagent_prompt.md:127 与
@@ -120,18 +122,16 @@ STATUSES = ("PRESERVED", "EXPLAINED", "BRIDGED",
 APPROVAL_KINDS = {"BRIDGE": "bridge", "EXTEND": "extension"}
 
 
-def _sha256_file(path):
-    import hashlib
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+# m4：本文件曾有私有 _sha256_file（与 evidence.sha256_file 逐字等价，
+# 唯一调用点 :928 前有 os.path.isfile 守卫，缺失路径不会到达）——统一走
+# evidence.sha256_file 单一实现，读口径（分块 65536、hexdigest）不再漂移。
+_sha256_file = evidence.sha256_file
 
 
 def _load_json(path):
+    # utf-8-sig：容忍 Windows 编辑器常写的 BOM（无 BOM 文件不受影响）
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             return json.load(f), None
     except OSError as e:
         return None, "读取失败: %s" % e
@@ -338,7 +338,7 @@ def parse_anchors(self_dir):
         if not RE_SEC_TEX.match(name) or name == "sec_template.tex":
             continue
         path = os.path.join(self_dir, name)
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
             lines = f.read().splitlines()
         anchors = []          # (line_idx, kind, id)
         qid_lines = []        # (line_idx, qid)
@@ -404,7 +404,7 @@ def parse_asset_gaps(self_dir):
             continue
         path = os.path.join(self_dir, name)
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
                 lines = f.read().splitlines()
         except OSError:
             continue
@@ -428,10 +428,14 @@ def check_asset_conservation(workdir, manifest, units, rows=None, gaps=None):
     >= 源侧应保留总数，否则 FIDELITY_ASSET_LOST。
 
     A20：gaps 为 parse_asset_gaps 的结果——作者按 prompts 契约显式申报的
-    资产豁免。申报即从"应保留"集合中扣除，但每条申报都要过四项校验
-    （单元已登记 / 源侧确有该资产 / 理由非空话 / 产物侧并未真的保留），
-    所以门禁的牙齿不减：只是把"必须原样搬进来"从唯一通路变成"搬进来
-    或给出可核验理由"两条通路。
+    资产豁免。申报即从"应保留"集合中扣除，但每条申报都要过校验
+    （单元已登记 / 源侧该行确有该 kind 的资产 / 理由非空话），
+    "产物侧仍保留同类资产"只降为 STALE warning 不再拒绝——否则源
+    单元两图只迁入一图时，对真丢失图的正当申报被拒，ASSET_LOST
+    永挂成 REPAIR 死循环；守恒计数本身不受影响（豁免只减 need 不减
+    got），过度申报由 warning 与人工复核兜底。所以门禁的牙齿不减：
+    只是把"必须原样搬进来"从唯一通路变成"搬进来或给出可核验理由"
+    两条通路。
 
     rows 为 source-map.md 解析行（source_id -> scope），用于在缺失报文里
     指明每个资产“应迁入哪个切片”：scope 命中现有切片用该切片，doc-infra /
@@ -488,13 +492,21 @@ def check_asset_conservation(workdir, manifest, units, rows=None, gaps=None):
 
     # ---- 源侧计数 ----
     kept = {"figure": [], "table": []}   # [(source_file, lineno, source_id)]
+    # M2/MH1 建账：(sid, kind, source_lineno) -> 该位置同类资产实际出现
+    # 次数。豁免校验据账核对两点：① 申报的 kind 必须与源侧该行真实
+    # 存在的资产 kind 一致（此前 real_assets 只按 (sid, ln) 区间整段铺，
+    # table 资产行也能豁免 figure——"防止伪造豁免"校验形同虚设）；
+    # ② 同一行多个同类资产（如一行两个 \includegraphics）须逐条抵扣，
+    # 一条 gap 只豁免一个（此前 declared=set() 会把同行全部同类资产
+    # 一笔勾销）。
+    asset_pool = {}
     for s in (manifest.get("sources") or []):
         if not s.get("include", True):
             continue
         src = s.get("path") or ""
         full = src if os.path.isabs(src) else os.path.join(project_root, src)
         try:
-            with open(full, encoding="utf-8", errors="replace") as f:
+            with open(full, encoding="utf-8-sig", errors="replace") as f:
                 text = f.read()
         except OSError as e:
             warnings.append({
@@ -517,6 +529,9 @@ def check_asset_conservation(workdir, manifest, units, rows=None, gaps=None):
                 if not excluded:
                     tgt, _note = _target_of(owner)
                     kept[kind].append((src, ln, owner, tgt))
+                if owner:
+                    key = (owner, kind, ln)
+                    asset_pool[key] = asset_pool.get(key, 0) + 1
 
     # ---- 产物侧计数 ----
     prod = {"figure": [], "table": []}   # [(sec_file, lineno)]
@@ -525,7 +540,7 @@ def check_asset_conservation(workdir, manifest, units, rows=None, gaps=None):
             if not RE_SEC_TEX.match(name) or name == "sec_template.tex":
                 continue
             path = os.path.join(workdir, name)
-            with open(path, encoding="utf-8", errors="replace") as f:
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
                 found = _scan_asset_lines(f.read())
             for kind in ("figure", "table"):
                 prod[kind].extend((name, ln) for ln in found[kind])
@@ -538,13 +553,12 @@ def check_asset_conservation(workdir, manifest, units, rows=None, gaps=None):
     locator_unknown = {u.get("source_id") for u in units
                        if not RE_LOCATOR_LINES.search(
                            str(u.get("locator") or ""))}
-    # (sid, source_lineno) -> 源侧真实资产行号集合（按 kind）
-    real_assets = {}
-    for sf, entries in ranges.items():
-        for lo, hi, sid, _disp in entries:
-            for ln in range(lo, hi + 1):
-                real_assets.setdefault((sid, ln), set()).add(sf)
-    declared = set()          # (sid, kind, source_lineno) 已核验通过的豁免
+    # declared: (sid, kind, source_lineno) -> 已核验通过的豁免条数
+    # （MH1：一行多个同类资产须逐条抵扣，set 会把同行全部同类资产
+    # 一笔勾销——两图只报一条 gap 就双免）。asset_pool 在每条申报
+    # 核验通过后递减：同一行同类资产被申报次数超过实际出现次数时，
+    # 多出的申报按 NO_SUCH_ASSET 拒绝（防止一行资产被重复豁免）。
+    declared = {}
     for sid, kind, ln, reason, sec_name, line_idx in (gaps or []):
         if sid not in unit_ids:
             problems.append({
@@ -571,25 +585,48 @@ def check_asset_conservation(workdir, manifest, units, rows=None, gaps=None):
                 "detail": "%s 第 %d 行申报豁免 %s L%d，但该单元 locator 行号无法解析，"
                           "仅登记不扣除" % (sec_name, line_idx + 1, sid, ln)})
             continue
-        if (sid, ln) not in real_assets:
+        key = (sid, kind, ln)
+        if asset_pool.get(key, 0) < 1:
+            detail = ("%s 第 %d 行申报豁免 %s %s 类 L%d，但源侧该位置没有对应的"
+                      "%s 类资产（防止伪造豁免或 kind 误报）"
+                      % (sec_name, line_idx + 1, sid, kind, ln, kind))
+            if key in asset_pool:
+                detail += "；该行同类资产已被先前的申报豁免完"
             problems.append({
                 "code": "FIDELITY_GAP_NO_SUCH_ASSET",
-                "detail": "%s 第 %d 行申报豁免 %s %s 类 L%d，但源侧该位置没有对应资产"
-                          "（防止伪造豁免）" % (sec_name, line_idx + 1, sid, kind, ln)})
+                "detail": detail})
             continue
+        # H1：STALE 降为纯 warning 但仍计入 declared。原实现只要切片里
+        # 保留着任一同类资产（哪怕源单元原有两图、只迁入了一图），对真
+        # 丢失图写的正当 gap 申报就被整条拒绝——ASSET_LOST 永挂，报错
+        # 又指引作者写 gap、写了再被 STALE 拒，REPAIR 死循环。守恒数
+        # 本身不受影响（豁免只减 need，不减 got），过度申报由本 warning
+        # 与人工复核兜底。
         if any(s == sec_name for s, _l in prod[kind]):
             warnings.append({
                 "code": "FIDELITY_GAP_STALE",
-                "detail": "%s 第 %d 行申报豁免 %s L%d，但该切片仍保留 %s 类资产，申报可能过期"
+                "detail": "%s 第 %d 行申报豁免 %s L%d，但该切片仍保留 %s 类资产，"
+                          "申报可能过期（仍计入豁免，请人工核对是否误报）"
                           % (sec_name, line_idx + 1, sid, ln, kind)})
-            continue
-        declared.add((sid, kind, ln))
+        declared[key] = declared.get(key, 0) + 1
+        asset_pool[key] -= 1
 
     # ---- 守恒判定 ----
     for kind in ("figure", "table"):
-        need_all, got = len(kept[kind]), len(prod[kind])
-        kept[kind] = [e for e in kept[kind]
-                      if (e[2], kind, e[1]) not in declared]
+        got = len(prod[kind])
+        # MH1 逐条抵扣：每条已核验豁免只勾销 kept 中的一个同类资产生现
+        # （同一行多个 \includegraphics 时，set 一笔勾销会把只报一条
+        # gap 的作者误放行成"两条全免"）。
+        remaining_declared = dict(declared)
+        kept_kind, exempted = [], 0
+        for e in kept[kind]:
+            key = (e[2], kind, e[1])
+            if remaining_declared.get(key, 0) > 0:
+                remaining_declared[key] -= 1
+                exempted += 1
+                continue
+            kept_kind.append(e)
+        kept[kind] = kept_kind
         need = len(kept[kind])
         if got < need:
             # 按目标切片归因“仍未配齐”的资产：产物侧现有资产先抵扣各目标
@@ -635,13 +672,13 @@ def check_asset_conservation(workdir, manifest, units, rows=None, gaps=None):
                           "保留的资产，请在目标切片内写 "
                           "%% fidelity-gap: <SRC编号> <figure|table> L<源行号> | <原因与建议处置> "
                           "申报豁免（理由须可核验）"
-                          % (ASSET_KIND_LABEL[kind], need, len(declared), got,
+                          % (ASSET_KIND_LABEL[kind], need, exempted, got,
                              need - got, listing, more, tsum or "无法定位")})
 
     stats = {
         "source_kept": {k: len(kept[k]) for k in kept},
         "output": {k: len(prod[k]) for k in prod},
-        "declared_gaps": len(declared),
+        "declared_gaps": sum(declared.values()),
     }
     return problems, warnings, stats
 

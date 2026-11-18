@@ -180,6 +180,10 @@ class ShrinkCoursewareState(TypedDict, total=False):
     routing_action: Literal["PROCEED", "REPAIR_SECTION", "REPLAN", "REDISPATCH_ACCEPTANCE", "HALT"]
     repair_target: Optional[str]
     repair_reason: Optional[str]
+    # 恢复动作 reroute_to 的改道目标（仅 recovery 写入、仅 route_after_shuffle
+    # 在 stage=="ROUTED" 时消费一次）。必须声明为 schema 通道，否则 update_state
+    # 会静默丢弃该字段（历史 bug：改道指令写进补丁却从未生效）。
+    reroute_target: Optional[str]
     error_message: Optional[str]
     retry_count: int
     replan_count: int  # T1 映射重规划（REPLAN）累计次数，>3 熔断 HALT

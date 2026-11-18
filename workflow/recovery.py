@@ -120,10 +120,14 @@ def _patch_for(action: str, *, self_dir: str, target: Optional[str],
     if action == "abandon_dispatch":
         cur = str(halt_state.get("pending_dispatch") or "")
         want = str(dispatch_id or "")
-        if want and cur and os.path.basename(cur) and want not in cur:
-            raise RecoveryError(
-                "要求的派发单 %s 与当前挂起 %s 不一致（拒绝撤销别的单）"
-                % (want, cur))
+        # 精确比对派发单 id（basename 可能带 .json 后缀）。
+        # 子串包含会把 want="dsp-1" 误认成挂起的 "dsp-12.json"——防误撤变成误放行。
+        if want and cur:
+            cur_base = os.path.basename(cur)
+            if cur_base and cur_base not in (want, want + ".json"):
+                raise RecoveryError(
+                    "要求的派发单 %s 与当前挂起 %s 不一致（拒绝撤销别的单）"
+                    % (want, cur))
         if not cur and not want:
             raise RecoveryError("abandon_dispatch 需要说明要撤销的派发单")
         # 撤销后回到「该做什么就做什么」的门禁决策点

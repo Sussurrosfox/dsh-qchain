@@ -16,7 +16,6 @@ bug.md A20：`check_fidelity.py` 资产守恒对账只做计数，`disposition =
 
 用法：python -B -m pytest scripts/test_batch_g_a20.py -q
 """
-import json
 import os
 import shutil
 import sys
@@ -172,14 +171,36 @@ class TestA20GapChannel(_Tmp):
                       [w["code"] for w in warnings])
         self.assertEqual(stats["declared_gaps"], 0)
 
-    def test_stale_declaration_warns(self):
-        """申报豁免但切片里其实有图 → warning FIDELITY_GAP_STALE。"""
+    def test_stale_declaration_warns_but_still_counts(self):
+        """申报豁免但切片里其实有图 → STALE 降为 warning（H1：仍计入豁免）。
+
+        旧实现整条拒绝导致死循环：源单元两图只迁入一图时，对真丢失
+        图写的正当申报被 STALE 拒之门外，ASSET_LOST 永挂，报错又指引
+        作者写 gap、写了再被拒。守恒数不受影响（豁免只减 need）。
+        """
         self._sec("% fidelity-gap: SRC-026 figure L13 | 原图为手写扫描，"
                   "栅格化后文字不可读，正文已文字描述替代\n"
                   "\\includegraphics{fig_1.png}\n")
         problems, warnings, stats = self._run()
         self.assertIn("FIDELITY_GAP_STALE", [w["code"] for w in warnings])
-        self.assertEqual(stats["declared_gaps"], 0)
+        self.assertEqual(stats["declared_gaps"], 1)
+        # L13 被豁免扣除，应保留降为 2（L39/L42）
+        self.assertEqual(stats["source_kept"]["figure"], 2)
+
+    def test_stale_gap_for_truly_missing_figure_terminates(self):
+        """H1 死循环终结：切片保留一图、其余两图合法申报 → 通过。"""
+        self._sec("\\includegraphics{fig_1.png}\n"
+                  "% fidelity-gap: SRC-026 figure L39 | 原 TikZ 依赖未安装的"
+                  "宏包，已改用文字推导并在 teacherNote 说明\n"
+                  "% fidelity-gap: SRC-031 figure L42 | 原图为外部数据库截图，"
+                  "版权不明，建议人工重绘\n")
+        problems, warnings, stats = self._run()
+        self.assertEqual([p["code"] for p in problems], [])
+        # 切片仍保留同类资产 → 两条申报都带 STALE 提示，但都计入豁免
+        self.assertEqual([w["code"] for w in warnings].count(
+            "FIDELITY_GAP_STALE"), 2)
+        self.assertEqual(stats["declared_gaps"], 2)
+        self.assertEqual(stats["source_kept"]["figure"], 1)
 
     def test_gap_in_any_section_counts(self):
         """豁免锚点写在任意切片内都生效（按源资产归属，不按切片）。"""
@@ -230,6 +251,89 @@ class TestA20GapChannel(_Tmp):
         self.assertEqual(cf.parse_asset_gaps(self.workdir), [])
         problems, warnings, stats = self._run()
         self.assertEqual(stats["declared_gaps"], 0)
+
+
+class TestAssetPoolAccounting(_Tmp):
+    """MH1/M2：豁免按 (sid, kind, 行号) 逐条抵扣，kind 与出现次数都对账。
+
+    MH1 旧缺陷：declared=set() 把一行多个同类资产一笔勾销——一行两个
+    \\includegraphics 只报一条 gap，两个全免。
+    M2 旧缺陷：real_assets 只按 (sid, 行号) 区间铺，table 资产行也能
+    豁免 figure，"防止伪造豁免"校验形同虚设。
+    """
+
+    SRC2_TEXT = "\n".join(
+        ["line %d" % (i + 1) for i in range(0, 12)] +
+        # L13 一行两个图（MH1 夹具）
+        ["\\includegraphics{a.png}\\includegraphics{b.png}"] +
+        ["line"] * 26 +      # L14-39
+        ["line"] * 41) + "\n"  # L40-80
+
+    UNITS2 = _mk_units(("SRC-026", "src/1.3.tex", 10, 39, "preserved"))
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.src, "1.3.tex"), "w", encoding="utf-8") as f:
+            f.write(self.SRC2_TEXT)
+        self.manifest = dict(MANIFEST, project_root=self.d)
+
+    def _run2(self, body, rows=None):
+        self._sec(body)
+        return cf.check_asset_conservation(
+            self.workdir, self.manifest, self.UNITS2, rows or [],
+            cf.parse_asset_gaps(self.workdir))
+
+    def test_one_gap_exempts_only_one_of_two_same_line_figures(self):
+        """一行两图只报一条 gap → 只豁免一个（MH1 修复核心断言）。"""
+        problems, warnings, stats = self._run2(
+            "% fidelity-gap: SRC-026 figure L13 | 原图为手写扫描，"
+            "栅格化后文字不可读，正文已文字描述替代\n")
+        # 源侧 L13 两个 figure、kept=2；一条 gap 只抵扣一个 → 仍缺 1
+        # （旧 set 行为会把同 (sid, L13) 的两个 figure 一笔勾销）
+        self.assertEqual(stats["source_kept"]["figure"], 1)
+        self.assertEqual(stats["declared_gaps"], 1)
+        self.assertIn("FIDELITY_ASSET_LOST", [p["code"] for p in problems])
+
+    def test_two_gaps_exempt_both_same_line_figures(self):
+        """一行两图报两条 gap → 两个都豁免，通过。"""
+        problems, warnings, stats = self._run2(
+            "% fidelity-gap: SRC-026 figure L13 | 原图 a 为手写扫描，"
+            "栅格化后文字不可读，正文已文字描述替代\n"
+            "% fidelity-gap: SRC-026 figure L13 | 原图 b 为手写扫描，"
+            "栅格化后文字不可读，正文已文字描述替代\n")
+        self.assertEqual([p["code"] for p in problems], [])
+        self.assertEqual(stats["declared_gaps"], 2)
+        self.assertEqual(stats["source_kept"]["figure"], 0)
+
+    def test_third_gap_for_exhausted_line_is_rejected(self):
+        """一行两图报三条 gap → 第三条 NO_SUCH_ASSET（防重复豁免）。"""
+        problems, warnings, stats = self._run2(
+            "% fidelity-gap: SRC-026 figure L13 | 原图 a 为手写扫描，"
+            "栅格化后文字不可读，正文已文字描述替代\n"
+            "% fidelity-gap: SRC-026 figure L13 | 原图 b 为手写扫描，"
+            "栅格化后文字不可读，正文已文字描述替代\n"
+            "% fidelity-gap: SRC-026 figure L13 | 原图 c 为杜撰的第三个图，"
+            "源侧该行并不存在\n")
+        codes = [p["code"] for p in problems]
+        self.assertEqual(codes.count("FIDELITY_GAP_NO_SUCH_ASSET"), 1)
+        # 前两条仍生效
+        self.assertEqual(stats["declared_gaps"], 2)
+
+    def test_gap_with_wrong_kind_is_rejected(self):
+        """M2：figure 行申报 table → NO_SUCH_ASSET（kind 必须对账）。"""
+        problems, warnings, stats = self._run2(
+            "% fidelity-gap: SRC-026 table L13 | 该表格过宽无法排版，"
+            "已拆分为文字说明\n")
+        codes = [p["code"] for p in problems]
+        self.assertIn("FIDELITY_GAP_NO_SUCH_ASSET", codes)
+        self.assertEqual(stats["declared_gaps"], 0)
+
+    def test_starred_includegraphics_counts_as_figure(self):
+        """M1：\\includegraphics* 与命令名后空白同样计入图形类。"""
+        found = cf._scan_asset_lines(
+            "\\includegraphics*{a.png}\n"
+            "\\includegraphics {b.png}\n")
+        self.assertEqual(found["figure"], [1, 2])
 
 
 if __name__ == "__main__":

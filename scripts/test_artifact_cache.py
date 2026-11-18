@@ -11,7 +11,6 @@ r"""test_artifact_cache.py — audit §17 任务5 派生物缓存回归测试
 
 运行: python -m unittest discover scripts -p "test_artifact_cache.py" -v
 """
-import json
 import os
 import shutil
 import sys
@@ -24,7 +23,6 @@ PLUGIN_ROOT = os.path.abspath(os.path.join(HERE, ".."))
 if PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, PLUGIN_ROOT)
 
-from workflow.adapters import artifact_cache as ac  # noqa: E402
 from workflow.adapters.artifact_cache import (  # noqa: E402
     ArtifactCache,
     cache_key,
@@ -32,10 +30,8 @@ from workflow.adapters.artifact_cache import (  # noqa: E402
     file_digest,
     prompt_version,
 )
-from workflow.nodes import section_batch_nodes as sbn  # noqa: E402
 from workflow.nodes.section_batch_nodes import (  # noqa: E402
     node_t2_join_sections,
-    node_t2_plan_dispatch,
 )
 from workflow import contracts  # noqa: E402
 from workflow.nodes import mapping_nodes  # noqa: E402

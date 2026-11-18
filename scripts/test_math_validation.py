@@ -375,7 +375,7 @@ class CheckRenderStrictMath(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("card-bad-7", out)
         self.assertNotIn("g1", "\n".join(
-            l for l in out.splitlines() if "KaTeX" in l and "严格" in l))
+            ln for ln in out.splitlines() if "KaTeX" in ln and "严格" in ln))
         ev = self.report()["evidence"]["math_strict"]
         # student.html 含 6 段；teacher.html 不含 extra → 0 段
         self.assertEqual(ev["total"], 6)

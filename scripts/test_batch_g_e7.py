@@ -92,7 +92,6 @@ class TestProbeBrowser(unittest.TestCase):
                              {html_smoke.PROBE_TIMEOUT_ENV: "7"}):
             with self._patch(0, "[html_smoke] x") as _:
                 seen = {}
-                orig = html_smoke.subprocess.run
 
                 def spy(cmd, **kwargs):
                     seen["t"] = kwargs["timeout"]

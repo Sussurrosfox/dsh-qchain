@@ -263,7 +263,8 @@ function resolveSelfWorkspaceDirForWrite(ctx, hintSelfDir) {
   };
 }
 
-/** 跑 scripts/ledger.py（人工批准 / advisory 延期的唯一写入通路）。 */async function runLedger(ctx, selfDir, argv) {
+/** 跑 scripts/ledger.py（人工批准 / advisory 延期的唯一写入通路）。 */
+async function runLedger(ctx, selfDir, argv) {
   if (!selfDir) {
     return { success: false, output: '❌ 未找到 self 工作区目录（请指定 self_dir）', payload: null };
   }
@@ -3091,7 +3092,7 @@ export function apply(ctx, config = {}) {
               '- `/qchain status` : 查看当前题链流水线状态与检查点',
               '- `/qchain run [--title <标题>] [--profile <self_study|teaching|classroom，默认 self_study>] [--format <both|pdf|html>] [--execution-profile <legacy|faithful_fast>]` : 启动流水线',
               '- `/qchain resume [--title <标题>] [--profile <self_study|teaching|classroom，缺省沿用已确认值>] [--format <both|pdf|html>] [--execution-profile <legacy|faithful_fast>] [--token <Phase 0 令牌>]` : 从 Phase 0 断点恢复执行（令牌由真人用户提供；执行策略以检查点冻结版本为准）',
-              '- `/qchain gates` : 运行关键教研质量门禁体检 (编号、打乱只读核对、构建、版本比对诊断、运行时契约)',
+              '- `/qchain gates` : 运行关键教研质量门禁体检 (教学语义、教学预算、打乱只读核对、切片编号、防泄露版本比对诊断)',
             ].join('\n'),
           };
         }
@@ -3140,11 +3141,15 @@ export function apply(ctx, config = {}) {
           const budReport = path.join(targetDir, '.pd', 'reports', 'check_budget.json');
           const shuReport = path.join(targetDir, '.pd', 'reports', 'shuffle_options.json');
           try { fs.mkdirSync(path.dirname(pedReport), { recursive: true }); } catch (_) {}
-          const resP = await runPython([path.join(engineRoot, 'scripts/check_pedagogy.py'), targetDir, '--json', pedReport], proj, 30000, pythonBin);
-          const resB = await runPython([path.join(engineRoot, 'scripts/check_budget.py'), targetDir, '--stage', 'delivery', '--json', budReport], proj, 30000, pythonBin);
-          const res0 = await runPython([path.join(engineRoot, 'scripts/shuffle_options.py'), targetDir, '--verify', '--json', shuReport], proj, 30000, pythonBin);
-          const res1 = await runPython([path.join(engineRoot, 'scripts/check_numbering.py'), targetDir], proj, 30000, pythonBin);
-          const res2 = await runPython([path.join(engineRoot, 'scripts/compare_versions.py'), '--diagnostic', targetDir], proj, 30000, pythonBin);
+          // 五个门禁互不依赖且只读（各自 --json 报告落不同文件），并行执行：
+          // 串行 await 会把墙钟时间拉长到 5 倍（每门禁 30s 超时上限）。
+          const [resP, resB, res0, res1, res2] = await Promise.all([
+            runPython([path.join(engineRoot, 'scripts/check_pedagogy.py'), targetDir, '--json', pedReport], proj, 30000, pythonBin),
+            runPython([path.join(engineRoot, 'scripts/check_budget.py'), targetDir, '--stage', 'delivery', '--json', budReport], proj, 30000, pythonBin),
+            runPython([path.join(engineRoot, 'scripts/shuffle_options.py'), targetDir, '--verify', '--json', shuReport], proj, 30000, pythonBin),
+            runPython([path.join(engineRoot, 'scripts/check_numbering.py'), targetDir], proj, 30000, pythonBin),
+            runPython([path.join(engineRoot, 'scripts/compare_versions.py'), '--diagnostic', targetDir], proj, 30000, pythonBin),
+          ]);
           const out = [
             `[教学语义与认知门禁] (code: ${resP.code})\n${resP.stdout || resP.stderr || '通过'}`,
             `[教学预算与长链密度] (code: ${resB.code})\n${resB.stdout || resB.stderr || '通过'}`,

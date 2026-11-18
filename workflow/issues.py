@@ -194,6 +194,18 @@ CODE_ROUTES: Dict[str, Route] = {
     "PROV_CHECKER_NEEDS_EVIDENCE": Route("provenance", "agent", SECTION),
     "PROV_CHECKER_REVISE": Route("provenance", "agent", SECTION),
     "PROV_CHECKER_STALE": Route("provenance", "agent", SECTION),
+    # 手工编辑登记（.pd/manual-edits.json）本身的问题：改切片解决不了，
+    # 由真人修登记（重新 --register-manual-edit 或修正登记文件）。
+    # 漏登这三码时血缘门禁会以「未登记错误」硬停机并误导人去补路由表。
+    "PROV_MANUAL_EDIT_UNKNOWN_SECTION": Route(
+        "provenance_manual", "human", ".pd/manual-edits.json"),
+    "PROV_MANUAL_EDIT_BAD_DIGEST": Route(
+        "provenance_manual", "human", ".pd/manual-edits.json"),
+    "PROV_MANUAL_EDIT_NO_REASON": Route(
+        "provenance_manual", "human", ".pd/manual-edits.json"),
+    # warning 级：重复登记只提醒，不阻断
+    "PROV_MANUAL_EDIT_DUPLICATE": Route(
+        "provenance_manual", "human", ".pd/manual-edits.json"),
     # --- 卡 07：check_budget 精确问题码 + 产物。课堂计划缺失/占位 → 确定性生成
     # （gen_classroom_plan.py，不派作者）；学生 PDF 页数超标 → 版式问题，人工，
     # 绝不回头改课堂计划 ---
@@ -203,6 +215,14 @@ CODE_ROUTES: Dict[str, Route] = {
                                        strict_blocks=True),
     # coverage-map 的 carrier_qid 留空 → 无法判定任务数，补覆盖表而非改切片
     "BUDGET_CARRIER_MISSING": Route("budget_carrier", "agent", _COV),
+    # --- M8：check_budget 的 _limit 通道（讲法/易错点缺失、课时与核心题量
+    # 超标）同权携带精确码；可修复产物都是 coverage-map.md（补表/改角色/
+    # 缩范围），不按 category 猜文件 ---
+    "BUDGET_TEACH_METHOD_MISSING": Route("budget_teach_method", "agent", _COV),
+    "BUDGET_PITFALL_MISSING": Route("budget_pitfall", "agent", _COV),
+    "BUDGET_LESSON_MINUTES_OVERFLOW": Route("budget_lesson_overflow",
+                                            "agent", _COV),
+    "BUDGET_CORE_TASK_OVERFLOW": Route("budget_core_overflow", "agent", _COV),
 }
 
 #: 前缀兜底（按顺序匹配；精确码优先）。
@@ -276,7 +296,9 @@ MESSAGE_CODE_ROUTES = (
     (re.compile(r"series=probchain|resume=probchain", re.I), "NUMBERING_LEGACY_SERIES"),
     (re.compile(r"未在 main\.tex 中装配|重复装配|切片编号 .* 同时占用"
                 r"|切片引入顺序", re.I), "NUMBERING_ASSEMBLY"),
-    # ---- check_dialogue ----    (re.compile(r"config\.yaml 解析失败|工作目录不存在", re.I), "DIALOGUE_CONFIG_ERROR"),
+    # ---- check_dialogue ---- 仅兜底：新报告自带 code（check_dialogue._item），
+    # 此行只为历史无 code 报告的文本分类兜底，勿据此扩展新规则。
+    (re.compile(r"config\.yaml 解析失败|工作目录不存在", re.I), "DIALOGUE_CONFIG_ERROR"),
     (re.compile(r"缺少 coverage-map\.md", re.I), "DIALOGUE_COVERAGE_MISSING"),
     (re.compile(r"已声明 .*off-(section|example)", re.I), "DIALOGUE_OPTOUT_MISSING"),
     (re.compile(r"sectiondialogue|exampledialogue|\\speaker|对话块|dialogue:", re.I),
@@ -691,10 +713,9 @@ def route_table_coverage(codes) -> Dict[str, List[str]]:
     真实缺口全集——没有任何 ``SCOPE_`` / ``FIDELITY_`` 之类的整族豁免。
     """
     known = set(CODE_ROUTES)
-    prefixes = tuple(p for p, _ in PREFIX_ROUTES)
-    covered = {str(c) for c in codes if c and any(str(c).startswith(p)
-                                                  for p in prefixes)}
-    missing = sorted({str(c) for c in codes if c} - known - covered)
+    # PREFIX_ROUTES 恒为 ()（收敛式兜底契约），无前缀豁免项；
+    # 若未来重新引入前缀兜底，须同步恢复本函数的 covered 计算。
+    missing = sorted({str(c) for c in codes if c} - known)
     return {"known_count": len(known), "missing": missing}
 
 

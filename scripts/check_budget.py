@@ -218,8 +218,14 @@ def check_budget_project(pdir, stage="planning"):
     stats["require_classroom_plan"] = bool(policy.get("require_classroom_plan", True))
     stats["policy_sources"] = dict(policy.get("sources") or {})
 
-    def _limit(msg):
-        """容量/偏好类限制：advisory → 仅提示（教师自选范围）；strict → 阻断。"""
+    def _limit(msg, code, artifact):
+        """容量/偏好类限制：advisory → 仅提示（教师自选范围）；strict → 阻断。
+
+        M8：与 problems 直排同权携带精确 code/artifact（卡 07 issue_meta），
+        不得因为走 advisory/strict 双通道就丢码——路由按码分流，不按 category
+        猜文件。advisory 分支只进 warnings（报告 warning 无码可带，属正常）。
+        """
+        _tag(msg, code, artifact)
         if advisory_budget:
             warnings.append(msg)
         else:
@@ -451,10 +457,10 @@ def check_budget_project(pdir, stage="planning"):
 
                 if method in PLACEHOLDER_WORDS:
                     msg = f"{r.get('node_id')} ({qid}): 缺失“推荐讲法”（翻转课堂教师讲解必需支撑，严禁留空或填占位符）"
-                    _limit(msg)
+                    _limit(msg, "BUDGET_TEACH_METHOD_MISSING", "coverage-map.md")
                 if pitfall in PLACEHOLDER_WORDS:
                     msg = f"{r.get('node_id')} ({qid}): 缺失“易错点”（翻转课堂靶向突破必需支撑，严禁留空或填占位符）"
-                    _limit(msg)
+                    _limit(msg, "BUDGET_PITFALL_MISSING", "coverage-map.md")
 
             # 5. 课时总时长上限 (N2 总量上限：硬约束，取消 20% 软顶豁免，修复 F5)
             # 卡 11：advisory 只提示教师缩小范围/调整预算，strict 才按已选范围阻断。
@@ -475,7 +481,7 @@ def check_budget_project(pdir, stage="planning"):
                         f"{lesson_minutes} 分钟，超额 {diff} 分钟；其中 core={core_minutes}m, "
                         f"support_inclass={support_minutes}m）。{tail}"
                     )
-                    _limit(msg)
+                    _limit(msg, "BUDGET_LESSON_MINUTES_OVERFLOW", "coverage-map.md")
 
             # 6. 核心题量上限（按唯一 (section, carrier_qid) 计，不按原文节点行数）
             if len(unique_core) > core_task_limit:
@@ -483,7 +489,7 @@ def check_budget_project(pdir, stage="planning"):
                     f"core 核心任务数量超标（当前 {len(unique_core)} 道 > 上限 {core_task_limit} 道）。"
                     "认知负荷过大，建议将辅助练习题转入 self-study 角色或拆课。"
                 )
-                _limit(msg)
+                _limit(msg, "BUDGET_CORE_TASK_OVERFLOW", "coverage-map.md")
 
     # 7. Delivery 阶段扩展检查 (修复 F6, F7, F8)
     if stage == "delivery":

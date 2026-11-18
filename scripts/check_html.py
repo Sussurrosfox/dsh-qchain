@@ -20,7 +20,6 @@ check_html.py — HTML 卡片交付物结构门禁（qchain-html 专用）
 退出码: 0=通过, 1=发现问题, 2=缺少输入。
 """
 import argparse
-import json
 import os
 import re
 import sys
@@ -159,8 +158,14 @@ def main(argv=None):
     args = ap.parse_args(argv)
     workdir = os.path.abspath(args.workdir)
 
-    deck, _issues = tex2cards.parse_project(workdir)
+    deck, parse_issues = tex2cards.parse_project(workdir)
     problems = []
+    # M5：解析器诊断不得丢弃。tex2cards.parse_project 的 issues 装的是
+    # 牌组层根因（\fillin 参数未闭合、答案不在选项中、环境栈不平衡等），
+    # 旧实现直接 `_issues` 丢弃——牌组带着结构性裂口照样过检，问题只会在
+    # 更外层的渲染对账处以“槽位数量对不上”的表象冒出来，根因被掩盖。
+    for msg in parse_issues:
+        problems.append("tex2cards 解析诊断: %s" % msg)
     for version in ("student", "teacher"):
         check_file(os.path.join(workdir, version + ".html"), deck, version,
                    problems)

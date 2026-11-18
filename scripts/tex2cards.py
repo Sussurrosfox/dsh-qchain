@@ -83,20 +83,10 @@ RE_CTRL = re.compile(r"\\([a-zA-Z]+)\*?")
 # ---------------------------------------------------------------------------
 # 基础扫描工具（与 check_numbering.py / compare_versions.py 同口径）
 # ---------------------------------------------------------------------------
-def strip_comment(line):
-    r"""去掉行内注释；\% 是转义字符，不作为注释起点。"""
-    i = 0
-    while True:
-        j = line.find("%", i)
-        if j < 0:
-            return line
-        k = j - 1
-        while k >= 0 and line[k] == "\\":
-            k -= 1
-        if (j - 1 - k) % 2 == 1:  # 奇数个反斜杠 → \% 转义
-            i = j + 1
-        else:
-            return line[:j]
+# m4：本文件曾逐字复制 check_numbering.strip_comment（H3/H4 修复已证实
+# 注释口径漂移的代价——mask_comments 与原文裸扫会互相矛盾）。两处转义
+# 规则必须一字不差，故这里直接复用同一实现，不再维护副本。
+strip_comment = check_numbering.strip_comment
 
 
 def mask_comments(lines):

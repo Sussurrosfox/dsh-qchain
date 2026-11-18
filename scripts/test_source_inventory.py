@@ -85,7 +85,6 @@ class T01UnitSplit(unittest.TestCase):
         manifest = contracts.build_source_manifest(
             project_root=self.root, source_files=["8.md"])
         inv1 = inv.build_inventory(manifest, self.root)
-        by_loc = {u["locator"]: u["kind"] for u in inv1["units"]}
         kinds = {u["kind"] for u in inv1["units"]}
         self.assertIn("goal", kinds)        # 课时定位
         self.assertIn("definition", kinds)  # 定义段

@@ -14,7 +14,6 @@ r"""test_render.py — tex2cards / render_html / check_html 快速回归测试
 
 运行: python scripts/test_render.py
 """
-import json
 import os
 import re
 import shutil
@@ -231,6 +230,24 @@ class RenderContract(unittest.TestCase):
         render_both(self.tmp)
         rc = check_html.main([self.tmp])
         self.assertEqual(rc, 0)
+
+    def test_r08_check_html_surfaces_parse_issues(self):
+        # M5：tex2cards.parse_project 的解析诊断（牌组层根因）不得被
+        # check_html 丢弃——旧实现 `_issues` 直接扔掉，\fillin 参数未闭合
+        # 这类裂口只能以“槽位数量对不上”的表象在渲染对账处冒出来。
+        render_both(self.tmp)
+        sec = self.read("sec1.tex").replace(
+            r"\fillin[$2$]{15mm}[1/2/3/4]",
+            r"\fillin[$2$]{15mm[1/2/3/4]")
+        self.assertNotEqual(sec, self.read("sec1.tex"))  # 替换确实生效
+        with open(os.path.join(self.tmp, "sec1.tex"), "w",
+                  encoding="utf-8") as f:
+            f.write(sec)
+        deck, issues = tex2cards.parse_project(self.tmp)
+        self.assertTrue(
+            any("宽度参数未闭合" in i for i in issues), issues)
+        rc = check_html.main([self.tmp])
+        self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":

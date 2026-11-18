@@ -171,7 +171,7 @@ class TEV_EvidenceLedger(unittest.TestCase):
             write_config(d, allow_unattested=True)
             state = make_state(d)
             req = build_req(state)
-            digest = write_artifact(d, "sec1.tex", "% 直写放行\n")
+            write_artifact(d, "sec1.tex", "% 直写放行\n")
             ok_scopes, failures, entries = sbn._verify_requests_from_disk(d, [req])
             self.assertEqual(ok_scopes, ["sec1"])
             self.assertEqual(failures, {})

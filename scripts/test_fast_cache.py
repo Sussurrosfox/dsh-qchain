@@ -32,7 +32,6 @@ for path in (HERE, PLUGIN_ROOT):
 
 import check_agent_audit  # noqa: E402
 import evidence  # noqa: E402
-from workflow.adapters.artifact_cache import ArtifactCache, config_digest  # noqa: E402
 from workflow.nodes import agent_nodes  # noqa: E402
 from workflow.nodes import section_batch_nodes as sbn  # noqa: E402
 from workflow.nodes import t4_review_batch_nodes as t4nodes  # noqa: E402

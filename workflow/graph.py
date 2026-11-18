@@ -334,6 +334,13 @@ def create_legacy_graph(checkpointer: Optional[Any] = None) -> Any:
         {
             "t3_checks": "t3_checks",
             "repair_section": "repair_section",
+            # 恢复动作 reroute_to 的合法目标（recovery.REROUTE_TARGETS 闭集）。
+            # as_node="t2_shuffle_options" 续跑时 router 可能返回这些目标。
+            "t1_request_source_audit": "t1_request_source_audit",
+            "t2_submit_and_check_sections": "t2_submit_and_check_sections",
+            "t3_build": "t3_build",
+            "t4_make_review_pack": "t4_make_review_pack",
+            "repair_deterministic": "repair_deterministic",
             END: END
         }
     )
@@ -469,17 +476,6 @@ def create_shrink_courseware_graph(checkpointer: Optional[Any] = None) -> Any:
     「顺手换图」的静默行为。
     """
     return create_legacy_graph(checkpointer=checkpointer)
-
-
-class ExecutionGraphNotImplemented(RuntimeError):
-    """faithful-fast-v1 执行图不可用时的显式错误（**绝不静默回退 legacy**）。
-
-    卡15 起 fast 图已真正接通，本异常不再由图本身抛出；保留类型是为了让
-    外部调用点（旧测试/宿主）仍能识别这一语义：把未实现冒充已实现会污染
-    验收证据，也会让旧行为冒名顶替新执行图。
-    """
-
-    code = "EXECUTION_GRAPH_NOT_IMPLEMENTED"
 
 
 def _apply_fast_join_routing(state: Any, patch: Any) -> Any:
@@ -660,6 +656,13 @@ def create_fast_graph(checkpointer: Optional[Any] = None) -> Any:
     workflow.add_conditional_edges("t2_shuffle_options", route_after_shuffle, {
         "t3_checks": "t3_checks",
         "repair_section": "repair_section",
+        # 恢复动作 reroute_to 的合法目标（recovery.REROUTE_TARGETS 闭集）。
+        # 本图没有逐节 T1：t1_request_source_audit 改道统一落到合并规划节点。
+        "t1_request_source_audit": "fast_t1_request_unified_plan",
+        "t2_submit_and_check_sections": "t2_submit_and_check_sections",
+        "t3_build": "t3_build",
+        "t4_make_review_pack": "t4_make_review_pack",
+        "repair_deterministic": "repair_deterministic",
         END: END,
     })
 

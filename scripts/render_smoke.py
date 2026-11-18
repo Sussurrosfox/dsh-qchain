@@ -175,7 +175,7 @@ def smoke_one_pdf(pdftoppm, self_dir, name, smoke_dir, problems):
     opts_page = find_option_page(texts)
     if opts_page is None:
         problems.append("%s.pdf 未找到选项组模式页（%s+%s），只渲染第 1 页"
-                        % (name, OPTION_PATTERN_LABEL))
+                        % (name, "／", "/"))
 
     targets = [("p1", 1, None)]
     if opts_page is not None and opts_page != 1:

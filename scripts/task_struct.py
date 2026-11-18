@@ -178,8 +178,8 @@ def parse_section_structure(tex_content, expected_qids=None):
     # 4. 预计算行首位置用于快速定位行号
     lines = tex_content.splitlines(keepends=True)
     line_starts = [0]
-    for l in lines[:-1]:
-        line_starts.append(line_starts[-1] + len(l))
+    for ln in lines[:-1]:
+        line_starts.append(line_starts[-1] + len(ln))
 
     def get_lineno(pos):
         return bisect.bisect_right(line_starts, pos)

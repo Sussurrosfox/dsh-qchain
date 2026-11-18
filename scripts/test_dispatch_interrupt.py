@@ -16,7 +16,6 @@ r"""test_dispatch_interrupt.py — 任务卡20：批次派发入口（C12.2）�
 """
 
 import hashlib
-import json
 import os
 import sys
 import tempfile

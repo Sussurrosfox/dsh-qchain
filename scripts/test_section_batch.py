@@ -13,7 +13,6 @@ r"""test_section_batch.py — P1 T2 fan-out 派发节点回归测试（unittest 
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile

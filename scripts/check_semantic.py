@@ -26,7 +26,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import sys
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -48,16 +47,12 @@ SEMANTIC_DIR_REL = os.path.join(".pd", "semantic")
 SHUFFLE_MAP_REL = os.path.join(".pd", "shuffle-map.json")
 SCHEMA_VERSION = 1
 CONCLUSIONS = ("PASS", "REVISE", "NEEDS_EVIDENCE")
-#: 统一口径（见 section_scan：扩展名可选、\\include 同等对待）
+#: 统一口径（见 section_scan：扩展名可选、\include 同等对待）
 RE_MAIN_INPUT = section_scan.RE_MAIN_INPUT
 
-
-def _sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+# m4：私有 _sha256_file 与 evidence.sha256_file 逐字等价（唯一调用点
+# :151 前有 isfile 守卫）——统一走单一实现，不再维护副本。
+_sha256_file = evidence.sha256_file
 
 
 def _load_json(path):

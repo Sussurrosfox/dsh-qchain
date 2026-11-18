@@ -524,7 +524,6 @@ def compare_html_version(workdir, args, report, src_texts, raw_texts, forbid):
         return ["解析 student.html 或 teacher.html 失败"]
 
     stu_pages = [t for _cid, t in stu_pages_tuples]
-    tea_pages = [t for _cid, t in tea_pages_tuples]
 
     # A23：泄露扫描专用视图——跳过"可见但设计上含答案"的区域
     # （选择题选项组 / 延迟发放揭示区）。卡片一致性等其他检查仍用全量可见文本。
@@ -613,7 +612,6 @@ def compare_html_version(workdir, args, report, src_texts, raw_texts, forbid):
 
     # 3. 卡片一致性核对
     n_sol_src = sum(len(re.findall(r"\\begin\{solution\}", t)) for t in src_texts.values())
-    n_note_src = sum(len(re.findall(r"\\begin\{teacherNote\}", t)) for t in src_texts.values())
     stu_ids = [cid for cid, _ in stu_pages_tuples]
     tea_ids = [cid for cid, _ in tea_pages_tuples]
     if stu_ids != tea_ids:
@@ -626,7 +624,6 @@ def compare_html_version(workdir, args, report, src_texts, raw_texts, forbid):
 
     tea_vis_sol = count_visible_blocks(t_raw, "qc-reveal qc-solution")
     stu_vis_sol = count_visible_blocks(s_raw, "qc-reveal qc-solution")
-    tea_vis_note = count_visible_blocks(t_raw, "qc-teacher-note")
     stu_vis_note = count_visible_blocks(s_raw, "qc-teacher-note")
 
     if tea_vis_sol != n_sol_src:

@@ -97,6 +97,26 @@ def run_gate(d):
     return rc, buf.getvalue()
 
 
+def _copy_katex(d):
+    kdir = os.path.join(d, "katex")
+    os.makedirs(kdir, exist_ok=True)
+    for need in ("katex.min.js", "auto-render.min.js", "katex.min.css"):
+        shutil.copy(os.path.join(KATEX_SRC, need), os.path.join(kdir, need))
+
+
+def _html_buttons(v, buttons):
+    btns = "".join(
+        '<button type="button" class="qc-option" data-correct="%s">%s'
+        "</button>" % ("true" if b == "甲" else "false", b)
+        for b in buttons)
+    return ('<!DOCTYPE html><html><head><meta charset="utf-8">'
+            "<title>%s</title></head><body>"
+            '<span class="qc-slot" data-slot="s1"><span class="qc-blank">'
+            "</span>"
+            '<span class="qc-options" role="group">%s</span></span>'
+            "</body></html>") % (v, btns)
+
+
 class CheckRenderGate(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="qchain-check-render-")
@@ -174,6 +194,123 @@ class CheckRenderGate(unittest.TestCase):
     def test_g4_clean_pass(self):
         make_self(self.tmp)
         rc, out = run_gate(self.tmp)
+        self.assertEqual(rc, 0, out)
+
+
+class CheckRenderV14(unittest.TestCase):
+    r"""v1.4 检修批（2026-11-19）：H4 注释剥除 / M9 权威切片清单 /
+    M6 空选项对齐 / M7 逐版本选项汉字守恒。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="qchain-check-render-v14-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _gate(self, files, student_html, teacher_html, cards):
+        for name, text in files.items():
+            with open(os.path.join(self.tmp, name), "w",
+                      encoding="utf-8") as f:
+                f.write(text)
+        for v, html in (("student", student_html), ("teacher", teacher_html)):
+            with open(os.path.join(self.tmp, v + ".html"), "w",
+                      encoding="utf-8") as f:
+                f.write(html)
+        _copy_katex(self.tmp)
+        if cards is not None:
+            with open(os.path.join(self.tmp, "cards.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(cards, f, ensure_ascii=False)
+        return run_gate(self.tmp)
+
+    # ---- G5（H4）：注释掉的 \fillin 不进源级账 ----
+    def test_g5_commented_fillin_not_counted(self):
+        sec = SEC1 + "% \\fillin[$9$]{15mm}[9/8/7] 幽灵槽位\n"
+        rc, out = self._gate(
+            {"sec1.tex": sec},
+            HTML_TMPL.format(v="student", extra=""), HTML_TMPL.format(v="teacher", extra=""),
+            CARDS_OK)
+        self.assertEqual(rc, 0, out)  # 幽灵槽位不得制造 RENDER_SLOT_LOST
+
+    # ---- G6（M9）：切片清单与 tex2cards.sec_inputs 同口径 ----
+    def test_g6_cjk_named_slice_scanned(self):
+        # “sec 附录.tex” 旧实现 re.fullmatch(r"sec[0-9A-Za-z_-]*\.tex")
+        # 不认 → 源级 0 槽位 vs 牌组 1 槽位 → RENDER_SLOT_LOST 假报；
+        # 修复后走 tex2cards.sec_inputs 权威清单，计数一致 → PASS。
+        rc, out = self._gate(
+            {"sec 附录.tex": SEC1},
+            HTML_TMPL.format(v="student", extra=""), HTML_TMPL.format(v="teacher", extra=""),
+            CARDS_OK)
+        self.assertEqual(rc, 0, out)
+
+    # ---- G7（M7）：单版本丢字不得被另一版本并集掩盖 ----
+    def test_g7_student_only_loss_fails_per_version(self):
+        sec = ("\\section*{第一节}\n\\begin{probchain}\n"
+               "% qid: q1\n"
+               "\\item 圈出正确记号：\\fillin[甲]{15mm}[甲/乙/丙/丁]。\n"
+               "\\ansspace{1cm}\n"
+               "\\begin{solution}甲。\\end{solution}\n"
+               "\\begin{teacherNote}看选项。\\end{teacherNote}\n"
+               "\\end{probchain}\n")
+        cards = {"schema": "qchain-html-deck/1",
+                 "cards": [{"id": "sec1-01", "kind": "question",
+                            "slots": [{"id": "s1", "answer": "甲",
+                                       "width": "15mm",
+                                       "options": ["甲", "乙", "丙", "丁"]}]}]}
+        # student 版丢了「丁」按钮；teacher 版完好——旧并集实现会静默
+        # 通过，单版本丢失被掩盖。
+        rc, out = self._gate(
+            {"sec1.tex": sec},
+            _html_buttons("student", ["甲", "乙", "丙"]),
+            _html_buttons("teacher", ["甲", "乙", "丙", "丁"]),
+            cards)
+        self.assertEqual(rc, 1)
+        self.assertIn("student.html", out)
+        self.assertIn("选项按钮丢失汉字", out)
+        self.assertIn("丁", out)
+        self.assertNotIn("teacher.html: 选项按钮丢失汉字", out)
+
+    def test_g7_both_versions_complete_pass(self):
+        sec = ("\\section*{第一节}\n\\begin{probchain}\n"
+               "% qid: q1\n"
+               "\\item 圈出正确记号：\\fillin[甲]{15mm}[甲/乙/丙/丁]。\n"
+               "\\ansspace{1cm}\n"
+               "\\begin{solution}甲。\\end{solution}\n"
+               "\\begin{teacherNote}看选项。\\end{teacherNote}\n"
+               "\\end{probchain}\n")
+        cards = {"schema": "qchain-html-deck/1",
+                 "cards": [{"id": "sec1-01", "kind": "question",
+                            "slots": [{"id": "s1", "answer": "甲",
+                                       "width": "15mm",
+                                       "options": ["甲", "乙", "丙", "丁"]}]}]}
+        rc, out = self._gate(
+            {"sec1.tex": sec},
+            _html_buttons("student", ["甲", "乙", "丙", "丁"]),
+            _html_buttons("teacher", ["甲", "乙", "丙", "丁"]),
+            cards)
+        self.assertEqual(rc, 0, out)
+
+    # ---- G8（M6）：空选项与渲染侧数量对齐 ----
+    def test_g8_trailing_empty_option_counts_consistently(self):
+        # 源侧 [1/2/3/4/] 的尾空项：tex2cards 会渲染出一个空按钮。
+        # 旧实现过滤空项（源 4）vs 牌组 5 → RENDER_OPTION_LOST 假报；
+        # 修复后两侧同为 5（空项本身由 check_numbering 报内容问题）。
+        sec = SEC1.replace("[1/2/3/4]", "[1/2/3/4/]")
+        html = HTML_TMPL.format(
+            v="student", extra="").replace(
+            '<button type="button" class="qc-option" data-correct="false">'
+            "4</button>",
+            '<button type="button" class="qc-option" data-correct="false">'
+            "4</button>"
+            '<button type="button" class="qc-option" data-correct="false">'
+            "</button>")
+        cards = {"schema": "qchain-html-deck/1",
+                 "cards": [{"id": "sec1-01", "kind": "question",
+                            "slots": [{"id": "sec1-01-s1", "answer": "$2$",
+                                       "width": "15mm",
+                                       "options": ["1", "2", "3", "4", ""]}]}]}
+        rc, out = self._gate(
+            {"sec1.tex": sec}, html, html, cards)
         self.assertEqual(rc, 0, out)
 
 

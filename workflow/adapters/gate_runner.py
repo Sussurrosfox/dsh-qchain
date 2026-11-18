@@ -29,8 +29,8 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from .script_runner import ScriptRunner, _iso
-from ..state import GateReport, GateIssue
+from .script_runner import ScriptRunner
+from ..state import GateReport
 
 #: 可进程内合并执行的纯 Python 门禁脚本（gate 名 → 脚本文件名）。
 #: XeLaTeX/HTML/外部构建不在此列；新增门禁脚本只需遵循

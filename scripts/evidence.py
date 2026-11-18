@@ -1059,12 +1059,19 @@ def validate_acceptance_json(rec, current_digest=None, student_pdf_sha=None,
 
 
 def validate_review_notes(notes, compare_report, compare_report_sha,
-                          input_digest, pdf_sha256=None, html_sha256=None):
+                          input_digest, pdf_sha256=None, html_sha256=None,
+                          html_content_sha256=None, warnings=None):
     """校验 .pd/review-notes.json 与当前 compare 报告/交付物产物的绑定关系。
 
     返回问题列表（空 = 通过）：报告文件哈希、输入摘要、产物哈希必须
     与当前一致（上次同名文件不能替代本次审查）；compare 报告中的每条
     疑似项（severity=review 的 issue_id）都必须有带判断与证据的复核记录。
+
+    A24：html_sha256 字节绑定允许用 notes 里的 html_content_sha256
+    （学生可见内容身份，render_html.py:356 的 GENERATED_AT 时间戳每次
+    渲染都让字节漂移但内容不变）做等价放行——字节不一致但内容身份一致
+    时记入 warnings（非 problem），复核维持有效。pdf/compare/input_digest
+    无此豁免：它们的哈希只在内容真变时漂，重签即人工结论转移。
     """
     problems = []
     for k in ("schema_version", "compare_report_sha256", "input_digest", "decisions"):
@@ -1085,8 +1092,19 @@ def validate_review_notes(notes, compare_report, compare_report_sha,
     if html_sha256 is not None and "html_sha256" in notes:
         for k in ("student", "teacher"):
             if (notes["html_sha256"] or {}).get(k) != (html_sha256 or {}).get(k):
+                recorded = (notes.get("html_content_sha256") or {}).get(k)
+                current = (html_content_sha256 or {}).get(k) \
+                    if isinstance(html_content_sha256, dict) else None
+                if recorded and current and recorded == current:
+                    if warnings is not None:
+                        warnings.append(
+                            "review-notes.json 绑定的 %s.html 字节哈希已变，"
+                            "但学生可见内容一致（渲染层变动），复核维持有效" % k)
+                    continue
                 problems.append("review-notes.json 绑定的 %s.html 哈希与当前构建"
-                                "不一致（旧复核不覆盖新 HTML）" % k)
+                                "不一致（旧复核不覆盖新 HTML；内容身份%s，"
+                                "内容未变时可用 redeliver.py 重签渲染层绑定）"
+                                % (k, "未登记" if not recorded else "已改变"))
     issue_ids = {i["issue_id"] for i in compare_report.get("issues", [])
                  if i.get("severity") == "review" and i.get("issue_id")}
     decided = set()

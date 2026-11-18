@@ -39,7 +39,7 @@
 ## 二、 目录结构概览
 
 ```
-daily/
+dsh-qchain/
 ├── workflow/                       # LangGraph 核心编排引擎
 │   ├── state.py                    # 强类型状态定义 ShrinkCoursewareState
 │   ├── graph.py                    # StateGraph 组装 (节点注册、单向推进、条件路由)
@@ -49,11 +49,11 @@ daily/
 │   ├── nodes/                      # 流程执行节点 (Phase 0, T0~T4, 定点返修)
 │   └── adapters/                   # 隔离适配器 (ScriptRunner, LLMWorker)
 ├── scripts/                        # 核心验证、构建与状态脚本 (build, check_*, deliver, pdstate, tikz_rasterize, redeliver, render_smoke)
+│   └── (test_*.py / test_*.mjs)    # 自动化测试套件
 ├── templates/                      # LaTeX (大8开横版双栏) 与配置模板
 ├── prompts/                        # 子 Agent 提示词模板 (subagent_prompt, acceptance_prompt)
 ├── references/                     # 生产规范与 TeX 接口说明
-├── examples/                       # 历史示例
-└── tests/                          # 自动化测试套件
+└── examples/                       # 历史示例
 ```
 
 ---
@@ -91,7 +91,11 @@ python workflow/runner.py --project . --status
 
 ### 3. 运行自动化测试
 ```powershell
-python -m unittest discover tests
+# Python 全量测试（pytest）
+python -X utf8 -m pytest scripts workflow -q
+
+# Node 测试（dispatch 运行时 / path_safety 同步对 / 策略引擎等）
+node --test scripts/test_dispatch_runtime.mjs scripts/test_path_safety.mjs scripts/test_policy_engine.mjs scripts/test_attempts_ledger.mjs scripts/test_atomics.mjs scripts/test_jsonl_stream.mjs
 ```
 
 ---

@@ -6,11 +6,9 @@ and initializes the .pd/run.json execution contract.
 import hashlib
 import json
 import os
-import shutil
-import re
 import sys
 from datetime import datetime, timezone
-from typing import Dict, Any, List
+from typing import Dict, Any
 from ..state import ShrinkCoursewareState
 from ..adapters.script_runner import ScriptRunner
 

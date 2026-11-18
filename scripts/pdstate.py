@@ -110,12 +110,25 @@ def output_name(task_id):
     return task_id + ".tex"
 
 
+class RunJsonError(Exception):
+    """run.json 存在但内容损坏（非合法 JSON / 非合法 UTF-8）。
+
+    与「文件不存在」严格区分：损坏时必须人工排查或恢复备份，
+    绝不能被当成缺失走重建路径（init 会覆盖写 run.json）。
+    """
+
+
 def load_run(pdir):
     path = os.path.join(pdir, ".pd", "run.json")
     if not os.path.exists(path):
         return None, path
-    with open(path, encoding="utf-8") as f:
-        return json.load(f), path
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f), path
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise RunJsonError(
+            "%s 损坏（%s）：请人工排查/恢复备份后再操作"
+            "（不得自动重建覆盖）" % (path, e)) from e
 
 
 def save_run(path, run):
@@ -300,7 +313,12 @@ def next_attempt_id(pdir, task_id, task):
 
 
 def cmd_init(pdir, args):
-    run, path = load_run(pdir)
+    try:
+        run, path = load_run(pdir)
+    except RunJsonError as e:
+        # 损坏与缺失严格分开：损坏的 run.json 不得被 init 覆盖重建
+        print("[pdstate] %s" % e)
+        return 2
     if run is not None:
         print("[pdstate] run.json 已存在（run_id=%s）；如需重建请先备份删除，"
               "或用 invalidate 更新摘要。" % run["run_id"])
@@ -468,8 +486,13 @@ def cmd_submit(pdir, run, path, args):
     if not os.path.exists(tj_path):
         print("[pdstate] [冲突] 缺少冻结的 %s（attempt 目录不完整）" % tj_path)
         return 1
-    with open(tj_path, encoding="utf-8") as f:
-        frozen = json.load(f)
+    try:
+        with open(tj_path, encoding="utf-8") as f:
+            frozen = json.load(f)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        print("[pdstate] [冲突] %s 损坏（%s）：attempt 目录不完整或被人工"
+              "改动，请先恢复/重建 attempt 再提交" % (tj_path, e))
+        return 1
     for key, expect in (("run_id", run["run_id"]), ("task_id", tid),
                         ("attempt_id", aid)):
         if frozen.get(key) != expect:
@@ -500,8 +523,13 @@ def cmd_submit(pdir, run, path, args):
     if not os.path.exists(rj_path):
         print("[pdstate] 缺少 %s（写作者须提交 result.json）" % rj_path)
         return 2
-    with open(rj_path, encoding="utf-8") as f:
-        result = json.load(f)
+    try:
+        with open(rj_path, encoding="utf-8") as f:
+            result = json.load(f)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        print("[pdstate] result.json 损坏（%s）：写作者须提交合法的"
+              " result.json" % e)
+        return 2
     for key in ("run_id", "task_id", "attempt_id", "input_digest"):
         if result.get(key) != frozen.get(key):
             print("[pdstate] [冲突] result.json 复述的 %s=%s 与冻结值 %s 不一致"
@@ -591,8 +619,11 @@ def main():
     p.add_argument("--input", action="append", default=[],
                    help="本次派发的实际输入文件/目录（可多个），快照入 attempt")
     p.add_argument("--prompt-file", help="实际发送的提示词文件")
-    p = sub.add_parser("mark"); p.add_argument("task"); p.add_argument("status")
-    p = sub.add_parser("submit"); p.add_argument("task")
+    p = sub.add_parser("mark")
+    p.add_argument("task")
+    p.add_argument("status")
+    p = sub.add_parser("submit")
+    p.add_argument("task")
     sub.add_parser("invalidate")
     p = sub.add_parser("record")
     p.add_argument("task")
@@ -655,7 +686,11 @@ def main():
             return cmd_init(pdir, args)
     # D2：状态命令的 读(load_run)→改→写(save_run) 全程持锁
     with _RunLock(pdir):
-        run, path = load_run(pdir)
+        try:
+            run, path = load_run(pdir)
+        except RunJsonError as e:
+            print("[pdstate] %s" % e)
+            return 2
         if run is None:
             print("[pdstate] 缺少 .pd/run.json，请先运行 init。")
             return 2

@@ -11,11 +11,9 @@ agent_dispatch 子系统又按官方注释把它当**运行时可调**——同�
 * overrides 只换内容口径、不增删条目，路径缺失时一律记 None。
 """
 
-import copy
 import os
 import sys
 
-import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -119,8 +117,6 @@ def test_overrides_do_not_change_entry_count_or_paths(tmp_path):
     pdir, paths = _snapshot(tmp_path, "main_title: x\n", source_map="# map\n")
     base_digest, base_entries = evidence.digest_paths(paths)
     cfg_path = os.path.join(pdir, "config.yaml")
-    with open(cfg_path, "rb") as f:
-        raw = f.read()
     over_digest, over_entries = evidence.digest_paths(
         paths, {cfg_path: b"replaced content"})
     assert base_digest != over_digest

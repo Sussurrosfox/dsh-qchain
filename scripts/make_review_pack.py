@@ -34,7 +34,6 @@ student.pdf / teacher.pdf，则以子进程最佳努力调用 render_smoke.py
 """
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -46,8 +45,6 @@ for stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import evidence  # noqa: E402
-
-IMG_RE = re.compile(r"\\includegraphics(?:\[[^\]]*\])?\{([^{}]+)\}")
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 #: 与 render_smoke.py 的目录约定保持一致（冒烟截图 / 统一证据报告）
@@ -156,20 +153,28 @@ def main(argv=None):
     # ---- F05：共享证据模块统一收集输入清单与摘要（含装配顺序与图片资产） ----
     in_manifest = evidence.collect_inputs(pdir)
     digest = evidence.content_digest(in_manifest)
-    secs = [f for f in in_manifest["assembly_order"]
-            if re.match(r"sec", os.path.basename(f))]
-    if not secs:
-        secs = sorted(f for f in os.listdir(pdir)
-                      if re.fullmatch(r"sec.*\.tex", f))
+    # 切片清单与 tex2cards.sec_inputs 同口径（main.tex \input 顺序；无
+    # main.tex 时按编号排序并**排除 sec_template.tex**）——旧实现用
+    # re.match(r"sec")/re.fullmatch(r"sec.*\.tex") 双宽匹配，会把模板
+    # sec_template.tex 也当成内容切片写进审读包 scope。
+    import tex2cards  # noqa: E402  (sys.path 已含 scripts 目录)
+    secs = tex2cards.sec_inputs(pdir)
+    # 图片哈希直接取自共享证据清单（evidence.collect_inputs 已按
+    # GRAPHICS_EXTS 做扩展名探测与越界防护），不再用 IMG_RE 重复解析
+    # includegraphics——旧实现对无扩展名引用一律假报 MISSING。
+    img_exts = {ext.lower() for ext in evidence.GRAPHICS_EXTS}
     images = {}
-    for name in secs:
-        path = os.path.join(pdir, name)
-        if not os.path.exists(path):
+    for entry in in_manifest["files"]:
+        rel = entry["path"]
+        if os.path.splitext(rel)[1].lower() in img_exts:
+            images[rel] = entry["sha256"] or "MISSING"
+    for rel in in_manifest["missing"]:
+        # 缺失集合里只有三种非图片：.tex 切片与三个配置入口
+        # （evidence.ENTRY_FILES），其余都是探测失败的图片目标。
+        if rel.endswith(".tex") or rel in (
+                "config.yaml", "config.tex", "config-class.tex"):
             continue
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for img in IMG_RE.findall(f.read()):
-                ip = os.path.join(pdir, img)
-                images[img] = evidence.sha256_file(ip) or "MISSING"
+        images[rel] = "MISSING"
 
     outdir = os.path.join(pdir, ".pd", "review")
     os.makedirs(outdir, exist_ok=True)

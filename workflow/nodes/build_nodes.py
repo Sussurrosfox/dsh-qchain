@@ -9,7 +9,7 @@ import json
 import hashlib
 import re
 from typing import Dict, Any, List, Optional, Sequence
-from ..state import ShrinkCoursewareState, GateReport
+from ..state import ShrinkCoursewareState
 from ..adapters.script_runner import ScriptRunner
 from ..adapters.gate_runner import GateRunner
 from .. import issues as issues_mod
@@ -352,12 +352,18 @@ def _harvest_assets(self_dir: str, history: List[str]) -> None:
 
 def _mark_scopes_checked(self_dir: str, expected: Sequence[str],
                          history: List[str]) -> Dict[str, Any]:
-    """终审通过后逐节 mark checked（pdstate 契约的唯一 checked 入口）。"""
+    """终审通过后逐节 mark checked（pdstate 契约的唯一 checked 入口）。
+
+    checked/accepted 都视为"已越过 checked"——pdstate 的合法转移表里
+    accepted 不允许再回 checked（MARK_TRANSITIONS["checked"]={"produced"}），
+    对 accepted 切片再 mark 会 exit 1 且没有任何恢复路径，直接 HALT。
+    """
     runner = ScriptRunner(self_dir)
     statuses: Dict[str, Any] = {}
     for sec in expected:
-        if _pdstate_task_status(self_dir, sec) == "checked":
-            statuses[sec] = "checked"
+        cur = _pdstate_task_status(self_dir, sec)
+        if cur in ("checked", "accepted"):
+            statuses[sec] = cur
             continue
         code, out, err = runner.run_script(
             "pdstate.py", [self_dir, "mark", sec, "checked"])
@@ -1044,65 +1050,72 @@ def node_t3_compare(state: ShrinkCoursewareState) -> Dict[str, Any]:
     if not cmp_report["passed"]:
         if cmp_report["status"] == "REVIEW":
             notes_path = os.path.join(self_dir, ".pd", "review-notes.json")
+            notes_problems = ["缺少 .pd/review-notes.json（compare REVIEW 须人工复核记录）"]
+            a24_notes = []
             if os.path.exists(notes_path):
                 try:
                     scripts_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "scripts")
                     if scripts_dir not in sys.path:
                         sys.path.insert(0, scripts_dir)
                     import evidence
-                    with open(notes_path, "r", encoding="utf-8") as f:
+                    with open(notes_path, "r", encoding="utf-8-sig") as f:
                         notes_data = json.load(f)
                     cmp_raw = cmp_report.get("raw_report") or {}
-                    cmp_sha = cmp_report.get("report_sha256")
-                    if not cmp_sha and cmp_report.get("report_path") and os.path.exists(cmp_report["report_path"]):
-                        cmp_sha = hashlib.sha256(open(cmp_report["report_path"], "rb").read()).hexdigest()
-                    manifest = evidence.collect_inputs(self_dir)
-                    input_dg = evidence.content_digest(manifest)
-                    pdf_sha = cmp_raw.get("pdf_sha256") or {
-                        n: evidence.sha256_file(os.path.join(self_dir, n + ".pdf"))
-                        for n in ("student", "teacher") if os.path.exists(os.path.join(self_dir, n + ".pdf"))
-                    }
-                    html_sha = cmp_raw.get("html_sha256") or {
-                        n: evidence.sha256_file(os.path.join(self_dir, n + ".html"))
-                        for n in ("student", "teacher") if os.path.exists(os.path.join(self_dir, n + ".html"))
-                    }
-                    # 同步最新报告与产物哈希
-                    notes_data["compare_report_sha256"] = cmp_sha
-                    notes_data["input_digest"] = input_dg
-                    if pdf_sha:
-                        notes_data["pdf_sha256"] = pdf_sha
-                    if html_sha:
-                        notes_data["html_sha256"] = html_sha
-                    with open(notes_path, "w", encoding="utf-8") as f:
-                        json.dump(notes_data, f, ensure_ascii=False, indent=2)
-
-                    probs = evidence.validate_review_notes(
-                        notes_data, cmp_raw, cmp_sha, input_dg, pdf_sha, html_sha
-                    )
-                    if not probs:
-                        history.append("T3: compare_versions 存在待复核项，但经有效 .pd/review-notes.json 人工复核放行")
-                        return {
-                            "compare_gate": cmp_report,
-                            "stage": "T3_COMPARED",
-                            "routing_action": "PROCEED",
-                            "history": history
-                        }
+                    # 只读校验（G7）：绝不把当前产物哈希回写进人工复核记录——
+                    # 旧实现"先同步后校验"让任意旧复核静默重绑到未审新内容，
+                    # 绑定恒等必然通过，人工结论形同虚设。
+                    cmp_sha = evidence.sha256_file(cmp_report.get("report_path") or "")
+                    if cmp_sha is None:
+                        notes_problems = [
+                            "无法定位 compare 报告文件（report_path 缺失），"
+                            "无法校验复核绑定"]
                     else:
-                        history.append(f"T3: 校验 review-notes.json 存在问题: {probs}")
+                        manifest = evidence.collect_inputs(self_dir)
+                        input_dg = evidence.content_digest(manifest)
+                        pdf_sha = cmp_raw.get("pdf_sha256") or {
+                            n: evidence.sha256_file(os.path.join(self_dir, n + ".pdf"))
+                            for n in ("student", "teacher") if os.path.exists(os.path.join(self_dir, n + ".pdf"))
+                        }
+                        html_sha = cmp_raw.get("html_sha256") or {
+                            n: evidence.sha256_file(os.path.join(self_dir, n + ".html"))
+                            for n in ("student", "teacher") if os.path.exists(os.path.join(self_dir, n + ".html"))
+                        }
+                        # A24：学生可见内容身份（字节因 GENERATED_AT 每次渲染漂，
+                        # 内容一致则复核维持有效——见 evidence.validate_review_notes）
+                        html_content = {
+                            n: evidence.html_student_content_digest(
+                                os.path.join(self_dir, n + ".html"))
+                            for n in ("student", "teacher")
+                            if os.path.exists(os.path.join(self_dir, n + ".html"))
+                        }
+                        notes_problems = evidence.validate_review_notes(
+                            notes_data, cmp_raw, cmp_sha, input_dg, pdf_sha,
+                            html_sha, html_content, warnings=a24_notes)
                 except Exception as e:
-                    history.append(f"T3: 处理 review-notes.json 异常: {e}")
-                except Exception:
-                    pass
+                    notes_problems = ["处理 review-notes.json 异常: %s" % e]
+                if not notes_problems:
+                    history.append("T3: compare_versions 存在待复核项，但经有效 .pd/review-notes.json 人工复核放行")
+                    for w in a24_notes:
+                        history.append(f"T3: [A24] {w}")
+                    return {
+                        "compare_gate": cmp_report,
+                        "stage": "T3_COMPARED",
+                        "routing_action": "PROCEED",
+                        "history": history
+                    }
+                for p in notes_problems:
+                    history.append(f"T3: 校验 review-notes.json: {p}")
             repair_reason = (
                 "compare 存在疑似泄露项（severity=review），须修复或经人工复核写入 "
-                ".pd/review-notes.json"
+                ".pd/review-notes.json；复核绑定须与当前产物一致，绑定问题: "
+                + "; ".join(notes_problems[:5])
             )
         else:
             repair_reason = f"双版防泄露检查未通过: {cmp_report['status']}"
         if cmp_report["status"] == "REVIEW":
             # 卡 05：review 项只能人工复核（写入有效 review-notes.json），
             # 绝不自动派 Agent 去“修”一个只是疑似的泄露项。
-            history.append(f"T3: compare REVIEW 无有效人工复核记录 -> HALT（不派 Agent）")
+            history.append("T3: compare REVIEW 无有效人工复核记录 -> HALT（不派 Agent）")
             return {
                 "compare_gate": cmp_report,
                 "stage": "HALTED",

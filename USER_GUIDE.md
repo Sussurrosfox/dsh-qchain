@@ -198,4 +198,5 @@ $$\text{calls} = 1 + K + R$$
 | `python scripts/gen_classroom_plan.py self/ --check` | 教案纯只读体检（检测占位符残留，不覆盖手改教案） |
 | `python scripts/build.py self` | 仅重建双版 PDF 并验收（需先执行打乱） |
 | `python scripts/shuffle_options.py self` | 选择题选项随机打乱（幂等；也可 `--verify` 只读复核） |
-| `python -m unittest tests/test_langgraph_pipeline.py` | 运行端到端流水线单元测试 |
+| `python -X utf8 -m pytest scripts workflow -q` | 运行全量测试套件（scripts/ 与 workflow/ 下所有 test_*.py） |
+| `node --test scripts/test_dispatch_runtime.mjs` | 运行 Node 派发运行时测试（6 个 .mjs 套件同理） |

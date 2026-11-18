@@ -615,7 +615,6 @@ class GRAPH03_CombinedReviewWiring(unittest.TestCase):
         """REVISE 之后重新规划终审时只复查失败 scope（不重复消耗全章审读）。"""
         state = _fast_state(self.d, sections=("sec1", "sec2", "sec3"),
                             combined_review_scopes=["sec3"])
-        from workflow.nodes import fast_review_nodes as frn
         captured = {}
 
         def fake_plan(state):

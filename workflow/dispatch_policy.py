@@ -450,7 +450,20 @@ def resolve_dispatch_policy(
         strict=not legacy, diagnostics=diagnostics)
 
     if frozen_block and frozen_block.get("configured_concurrency") is not None:
-        configured = int(frozen_block.get("configured_concurrency") or 0)
+        # 冻结契约同样走 _int_like 归一：手改/损坏的检查点可能存进
+        # "4"/3.5/True 这类脏值，裸 int() 会崩或把 True 静默当 1。
+        # 冻结通道非法一律显式拒绝（与本模块「拒绝猜测回退」的哲学一致）。
+        raw_frozen, frozen_reason = _int_like(
+            frozen_block.get("configured_concurrency"))
+        if frozen_reason or (raw_frozen is not None and (
+                raw_frozen < 0 or raw_frozen > MAX_CONCURRENCY_LIMIT)):
+            raise DispatchPolicyError(
+                CONFIG_CONCURRENCY_INVALID,
+                "冻结契约 configured_concurrency=%r 非法（%s）：检查点契约"
+                "损坏，拒绝猜测回退；请人工核对 .langgraph 检查点或新开 thread"
+                % (frozen_block.get("configured_concurrency"),
+                   frozen_reason or "超出 0..%d" % MAX_CONCURRENCY_LIMIT))
+        configured = int(raw_frozen or 0)
         concurrency_source = str(
             frozen_block.get("concurrency_source") or "frozen:dispatch")
     elif not legacy:

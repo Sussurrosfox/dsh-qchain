@@ -486,7 +486,6 @@ class NavigationBrowser(_BrowserCase):
 
     # ---------------- NAV-03 ----------------
     def test_nav03_paging_keyboard_hash_judge_answers(self):
-        n = len(self.deck["cards"])
         cards = self.deck["cards"]
         qi = [i for i, c in enumerate(cards) if c["kind"] == "question"]
         self.assertGreaterEqual(len(qi), 3)

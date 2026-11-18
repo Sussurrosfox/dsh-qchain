@@ -6,7 +6,7 @@ to atomically publish to release/.
 import json
 import os
 import sys
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List
 from ..state import ShrinkCoursewareState, GateReport
 from ..adapters.script_runner import ScriptRunner
 
@@ -168,7 +168,24 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
                 "history": history
             }
         target_sec = None
-        expected = state.get("expected_sections") or ["sec1", "sec2", "sec3"]
+        # 状态缺 expected_sections 时不得拿 ["sec1","sec2","sec3"] 之类的
+        # 硬编码兜底盲猜返修目标——修错切片会把 3 轮熔断白烧在无关内容上。
+        # T4 规划节点对同一缺失的契约就是 HALT（test_t02），这里保持一致。
+        expected = [s for s in (state.get("expected_sections") or [])
+                    if isinstance(s, str) and s]
+        if not expected:
+            history.append("T4: 教学验收 REVISE 但状态缺 expected_sections，HALT")
+            return {
+                "acceptance_gate": gate,
+                "acceptance_rounds": rounds,
+                "stage": "HALTED",
+                "routing_action": "HALT",
+                "error_message": (
+                    "教学验收结论为 REVISE 但状态缺 expected_sections，无法定位"
+                    "返修目标切片（请核对 .pd/dispatch-plan.json 的 "
+                    "expected_sections 字段，或用 pdstate recover 修态）"),
+                "history": history
+            }
         for iss in issues:
             if str(iss.get("status") or "").lower() == "fixed":
                 continue
@@ -179,8 +196,13 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
                     break
             if target_sec:
                 break
-        if not target_sec and expected:
+        if not target_sec:
+            # 验收问题 qid 未映射到任何 expected_sections：回退第一节属盲猜，
+            # 记进 history 让人可审计（qid 契约见 t4 派发单 expected_qids）。
             target_sec = expected[0]
+            history.append(
+                "T4: 验收问题未映射到任何 expected_sections（qid 无节前缀），"
+                "回退返修 %s（盲猜，请核查验收记录 qid）" % target_sec)
 
         return {
             "acceptance_gate": gate,
@@ -234,6 +256,10 @@ def node_t4_promote_and_deliver(state: ShrinkCoursewareState) -> Dict[str, Any]:
                 marker_reason = fh.read().strip()
         except OSError:
             marker_reason = ""
+    # 本节点是否动过该环境变量（只在动过时才在 finally 里还原——
+    # 不得 pop 掉用户/宿主进程预置的值，那是别人的配置不是我们的现场）。
+    _env_set_by_node = False
+    _prev_skip_env = None
     if os.environ.get("QCHAIN_ALLOW_SKIP_HTML_SMOKE") == "1" or os.path.isfile(skip_marker):
         deliver_args.append("--skip-html-smoke")
         # deliver.py 的 resolve_html_smoke_skip 要求环境变量显式确认才放行，
@@ -242,18 +268,27 @@ def node_t4_promote_and_deliver(state: ShrinkCoursewareState) -> Dict[str, Any]:
         # 因前一个工作区的显式跳过而被一并放过（E1/A12 的进程污染）。
         _prev_skip_env = os.environ.get("QCHAIN_ALLOW_SKIP_HTML_SMOKE")
         os.environ["QCHAIN_ALLOW_SKIP_HTML_SMOKE"] = "1"
+        _env_set_by_node = True
         if marker_reason:
             history.append(f"T4: HTML 侧浏览器验收按标记文件跳过，原因: {marker_reason[:200]}")
     else:
-        _prev_skip_env = None
         history.append("T4: HTML 侧浏览器验收按 auto 模式执行（浏览器不可用则降级为 blocked_env_degraded）")
     try:
-        code, out, err = runner.run_script("deliver.py", deliver_args)
+        # deliver.py 实测在 both 格式下约 12 分钟（13 道门禁 + HTML 离线包
+        # 真实浏览器验收）；300s 默认值会让正常交付被误判为超时熔断。
+        # 提供 env 覆盖以便极端环境继续收紧。
+        try:
+            _deliver_to = int(os.environ.get("QCHAIN_DELIVER_TIMEOUT") or 2400)
+        except ValueError:
+            _deliver_to = 2400
+        code, out, err = runner.run_script("deliver.py", deliver_args,
+                                           timeout=_deliver_to)
     finally:
-        if _prev_skip_env is None:
-            os.environ.pop("QCHAIN_ALLOW_SKIP_HTML_SMOKE", None)
-        else:
-            os.environ["QCHAIN_ALLOW_SKIP_HTML_SMOKE"] = _prev_skip_env
+        if _env_set_by_node:
+            if _prev_skip_env is None:
+                os.environ.pop("QCHAIN_ALLOW_SKIP_HTML_SMOKE", None)
+            else:
+                os.environ["QCHAIN_ALLOW_SKIP_HTML_SMOKE"] = _prev_skip_env
     history.append(f"T4: deliver.py 汇总门禁执行 (退出 {code}): {(out or err).strip()[:200]}")
 
     manifest_path = os.path.join(self_dir, "release", "manifest.json")

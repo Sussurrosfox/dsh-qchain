@@ -18,9 +18,7 @@ import sys
 import shutil
 import tempfile
 import json
-import hashlib
 import unittest
-import subprocess
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ENGINE_ROOT = os.path.dirname(SCRIPT_DIR)
@@ -32,7 +30,6 @@ import setup_self
 import check_budget
 import gen_classroom_plan
 import estimate_minutes
-import task_struct
 from workflow.nodes import human_nodes, init_nodes
 
 
@@ -66,7 +63,7 @@ class TestRedteamAttacks(unittest.TestCase):
                 "phase0_token_digest": "sha256:testtoken"
             }
         }
-        res = init_nodes.node_t0_init_scaffold(state)
+        init_nodes.node_t0_init_scaffold(state)
         cs_path = os.path.join(self.self_dir, ".pd", "confirmed-spec.json")
         self.assertTrue(os.path.exists(cs_path))
         with open(cs_path, "r", encoding="utf-8") as f:

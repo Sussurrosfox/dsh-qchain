@@ -40,7 +40,7 @@ from workflow.adapters.artifact_cache import (  # noqa: E402
     ArtifactCache, config_digest, prompt_version,
 )
 from workflow.adapters.worker_registry import worker_registry  # noqa: E402
-from workflow.nodes import agent_evidence, agent_nodes, mapping_nodes  # noqa: E402
+from workflow.nodes import agent_nodes, mapping_nodes  # noqa: E402
 import test_section_batch as tsb  # noqa: E402  （复用派发治具：write_config /
 #                                                   request_files / seed_agent_calls）
 

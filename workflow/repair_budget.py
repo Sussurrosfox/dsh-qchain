@@ -169,21 +169,26 @@ def resolve_limits(state: Dict[str, Any],
         per_scope = frozen_scope
     if frozen_total is not None:
         total = frozen_total
-    # 顶层显式覆盖只在没有冻结值时才生效（旧检查点 / 无执行契约的工程）
+    # 顶层显式覆盖只在没有冻结值时才生效（旧检查点 / 无执行契约的工程）。
+    # 「覆盖生效」用同一个布尔判定（合法非负 int）：无效覆盖值（负数/bool/
+    # 杂类型）不得静默压住合法的 config.yaml 通道值——否则坏值比好值
+    # 优先级更高，与下方声明的优先级链 state > config > profile 相悖。
     ov_scope = state.get("repair_per_scope_limit")
-    if frozen_scope is None and isinstance(ov_scope, int) \
-            and not isinstance(ov_scope, bool) and ov_scope >= 0:
+    ov_scope_ok = isinstance(ov_scope, int) and not isinstance(ov_scope, bool) \
+        and ov_scope >= 0
+    if frozen_scope is None and ov_scope_ok:
         per_scope = ov_scope
     ov_total = state.get("repair_total_limit")
-    if frozen_total is None and isinstance(ov_total, int) \
-            and not isinstance(ov_total, bool) and ov_total >= 0:
+    ov_total_ok = isinstance(ov_total, int) and not isinstance(ov_total, bool) \
+        and ov_total >= 0
+    if frozen_total is None and ov_total_ok:
         total = ov_total
     # A5：config.yaml 通道（弱于 state 显式覆盖、强于 profile 默认）
     cfg_scope = _as_int(cfg.get("repair_per_scope_limit"))
-    if frozen_scope is None and not isinstance(ov_scope, int) and cfg_scope is not None:
+    if frozen_scope is None and not ov_scope_ok and cfg_scope is not None:
         per_scope = cfg_scope
     cfg_total = _as_int(cfg.get("repair_total_limit"))
-    if frozen_total is None and not isinstance(ov_total, int) and cfg_total is not None:
+    if frozen_total is None and not ov_total_ok and cfg_total is not None:
         total = cfg_total
     # 运维覆盖（ops_override）：冻结执行契约之上的唯一显式放宽通道（见
     # ``load_ops_override``）。优先级：ops_override > frozen > state > config > profile。

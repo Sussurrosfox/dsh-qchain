@@ -483,11 +483,10 @@ def main(argv=None):
     mode = "verify" if args.verify else "apply"
     results, errors = scan_project(project, salt=args.salt,
                                    apply_changes=not args.verify)
-    shuffle_map_path = None
     if not args.verify:
         # 打乱血缘台账：语义审读摘要绑定打乱前候选，本台账证明当前切片
         # 是"被审读候选经确定性选项重排"得到（check_semantic 血缘校验）。
-        shuffle_map_path = write_shuffle_map(project, results)
+        write_shuffle_map(project, results)
 
     issues = []          # evidence issues：[{category, severity, message}]
     for e in errors:

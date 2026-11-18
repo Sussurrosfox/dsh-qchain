@@ -8,12 +8,16 @@ r"""redeliver.py — 一键重交付：修复 → 重建 → 证据哈希重对�
 .pd/agent-calls/*.json 里与产物 sha256 绑定的 digest（一次交付 24 处），
 最后才能跑 deliver.py。本脚本把这串动作收敛为一条命令：
 
-  步骤1  build.py            重建双模产物（--skip-build 时跳过步骤1-2）
-  步骤2  make_review_pack.py 重生成审读包（--skip-build 时跳过）
-  步骤3  证据哈希重对齐      重算当前产物 sha256，按各 JSON 既有 schema 更新
-                            digest 字段（其余字段一律不动）
-  步骤4  deliver.py          全量门禁终审；它 FAIL 则本脚本以相同退出码 FAIL
-                            并原样透传其输出
+  步骤1  shuffle_options.py  选项打乱先行（镜像 deliver 的 D1 顺序：shuffle
+                             是确定性且幂等的变异，必须先于 build 烘焙产物，
+                             否则 shuffle 重写 .tex 后产物与源分裂、选项修复
+                             首轮必失配一次）
+  步骤2  build.py            重建双模产物（--skip-build 时跳过步骤2-3）
+  步骤3  make_review_pack.py 重生成审读包（--skip-build 时跳过）
+  步骤4  证据哈希重对齐      重算当前产物 sha256，按各 JSON 既有 schema 更新
+                             digest 字段（其余字段一律不动）
+  步骤5  deliver.py          全量门禁终审；它 FAIL 则本脚本以相同退出码 FAIL
+                             并原样透传其输出
 
 对齐覆盖的 digest 校验点（归纳自 deliver.py 与 evidence.py 的校验逻辑）：
   A. .pd/review-notes.json（deliver.py 在 compare=review 时经
@@ -21,6 +25,8 @@ r"""redeliver.py — 一键重交付：修复 → 重建 → 证据哈希重对�
        - compare_report_sha256 ↔ .pd/reports/compare.json 当前文件哈希
        - input_digest          ↔ 当前受审输入 content_digest
        - pdf_sha256.{student,teacher} / html_sha256.{student,teacher}
+       - html_content_sha256.{student,teacher}（A24 内容身份，随字节重签
+         一并重盖章）
   B. .pd/acceptance/<scope>.json（evidence.validate_acceptance_json，
      conclusion=PASS 时强校验）：
        - content_digest ↔ 当前受审输入 content_digest
@@ -29,15 +35,28 @@ r"""redeliver.py — 一键重交付：修复 → 重建 → 证据哈希重对�
      EVIDENCE_STALE 对账与 check_provenance.py 的 writer attempt 认证）：
        - output_digests{rel: sha256} ↔ 各产物文件当前磁盘哈希
 
+对齐边界（高2 守卫——人工结论不得静默转移）：
+  review-notes.json / acceptance/<scope>.json 是人工结论记录。其
+  compare_report_sha256 / input_digest / pdf_sha256 / content_digest /
+  student_pdf_sha256 是**内容锚**：build.py 的 SOURCE_DATE_EPOCH 确定性
+  构建让这些哈希只在内容真变时漂。锚漂移=内容真变=旧结论不再覆盖新内容，
+  自动重签即"未经人工复核就把旧结论盖到新内容上"，本脚本拒绝并退出 1，
+  要求人工重新复核/重新验收后自行更新记录。
+  html 字节哈希（html_sha256 / student_html_sha256）是**渲染层绑定**：
+  render_html.py 的 GENERATED_AT 时间戳让字节每次构建漂移而内容不变。
+  内容锚未漂移时可自动重签字节哈希并同步重盖 html_content_sha256
+  内容身份（A24）——此时重签的只是渲染层指纹，人工结论覆盖的内容未变。
+  agent-calls 台账（C）是机器产物对账而非人工结论：照旧全量重签，但
+  缺失产物不伪造、留给门禁如实判失败。
+
 合法性说明：evidence.py 未提供"重签名" helper；这些记录是内容寻址的，
 重算哈希属合法维护而非绕过门禁——对齐只同步"内容指纹"，不改动审读结论/
 判断/证据文本，最终 deliver.py 仍全量校验（语义审读 section_digest、
 PD 状态契约、材料链等均不在对齐范围内，过期者照常被门禁拦下）。
 
-顺序细节：对齐前先跑 shuffle_options.py（镜像 deliver.py 的 D1 顺序——
-shuffle 是确定性且幂等的变异，必须先于受审摘要计算）；若存在
-review-notes.json，先重跑 compare_versions.py 刷新 compare.json 再取哈希
-（deliver 会确定性重跑同一报告，哈希一致）。
+顺序细节：shuffle 先行（见步骤1）；若存在 review-notes.json，对齐前先
+重跑 compare_versions.py 刷新 compare.json 再取哈希（deliver 会确定性
+重跑同一报告，哈希一致）。
 
 进程隔离：被调脚本一律经 subprocess 调用，不在本进程 import
 （evidence.py 是共享证据工具库，仅用于 sha256/摘要计算，属例外）。
@@ -134,9 +153,41 @@ def _set_field(data, dotted, new, changes):
         changes.append({"field": dotted, "old": old, "new": new})
 
 
-def realign_review_notes(data, compare_sha, digest, pdf_sha, html_sha):
-    """对齐 review-notes.json 的四处绑定（deliver.py 校验点 A）。纯函数。"""
-    changes = []
+def realign_review_notes(data, compare_sha, digest, pdf_sha, html_sha,
+                          html_content_sha=None):
+    """对齐 review-notes.json 的绑定（deliver.py 校验点 A）。纯函数。
+
+    高2 守卫——内容锚拒绝自动重签：
+    compare_report_sha256 / input_digest / pdf_sha256 是内容锚（build.py:25
+    SOURCE_DATE_EPOCH 确定性 → 这些哈希只在内容真变时漂）。旧实现无条件
+    重签它们，等于把人工复核结论静默转移到未经人工复核的新内容。锚漂移
+    时返回 (无变更, 拒绝说明)，由人工重新复核后自行更新记录。
+
+    渲染层绑定（html_sha256 字节 + html_content_sha256 内容身份）在内容
+    锚全部未漂移时可自动重签：字节因 render_html.py:356 的 GENERATED_AT
+    每次构建漂移，内容身份未变则复核仍有效（A24）。
+    """
+    changes, problems = [], []
+    anchor_drift = []
+    if compare_sha and "compare_report_sha256" in data \
+            and data["compare_report_sha256"] != compare_sha:
+        anchor_drift.append("compare_report_sha256")
+    if "input_digest" in data and data["input_digest"] != digest:
+        anchor_drift.append("input_digest")
+    if isinstance(data.get("pdf_sha256"), dict):
+        for k in ("student", "teacher"):
+            if pdf_sha.get(k) and data["pdf_sha256"].get(k) \
+                    and data["pdf_sha256"].get(k) != pdf_sha[k]:
+                anchor_drift.append("pdf_sha256." + k)
+    if anchor_drift:
+        problems.append(
+            "内容锚已漂移（%s）：内容真变，自动重签=人工复核结论转移到未审"
+            "新内容，拒绝；请人工重新复核 compare 疑似项并自行更新本文件"
+            "（对照 pdstate recover --approved-by 的人工确认哲学）"
+            % ", ".join(anchor_drift))
+        return changes, problems
+    # 内容锚未漂移：全量对齐是安全的（锚字段相等时 _set_field 天然零变更），
+    # 实际会发生变更的只有渲染层字段。
     if compare_sha and "compare_report_sha256" in data:
         _set_field(data, "compare_report_sha256", compare_sha, changes)
     if "input_digest" in data:
@@ -148,13 +199,45 @@ def realign_review_notes(data, compare_sha, digest, pdf_sha, html_sha):
     if isinstance(data.get("html_sha256"), dict):
         for k in ("student", "teacher"):
             if html_sha.get(k):
+                n0 = len(changes)
                 _set_field(data, "html_sha256." + k, html_sha[k], changes)
-    return changes
+                # A24：字节哈希重盖章时一并重盖内容身份，否则下次重渲染
+                # 又触发字节不一致。内容锚已校验未漂，此重签是渲染层的；
+                # 缺 html_content_sha256 键时创建之（旧记录升级——validate
+                # 的 A24 回退需要它，不创建则"用 redeliver 重签"指引成死
+                # 胡同）。仅在字节真重签时执行：字节新鲜则 validate 根本不
+                # 查内容身份，首轮保持零变更（幂等）。
+                if len(changes) > n0 and html_content_sha \
+                        and html_content_sha.get(k):
+                    if not isinstance(data.get("html_content_sha256"), dict):
+                        data["html_content_sha256"] = {}
+                    _set_field(data, "html_content_sha256." + k,
+                               html_content_sha[k], changes)
+    return changes, problems
 
 
 def realign_acceptance(rec, digest, pdf_sha, html_sha, html_content_sha=None):
-    """对齐 acceptance/<scope>.json 的产物绑定（校验点 B）。纯函数。"""
-    changes = []
+    """对齐 acceptance/<scope>.json 的产物绑定（校验点 B）。纯函数。
+
+    高2 守卫同 realign_review_notes：content_digest / student_pdf_sha256 是
+    内容锚，漂移即拒绝自动重签（验收是人工结论，不得静默转移）。
+    student_html_sha256 字节 + HTML_CONTENT_FIELD 内容身份是渲染层绑定，
+    内容锚未漂移时可自动重签。
+    """
+    changes, problems = [], []
+    anchor_drift = []
+    if "content_digest" in rec and rec["content_digest"] != digest:
+        anchor_drift.append("content_digest")
+    if "student_pdf_sha256" in rec and pdf_sha.get("student") \
+            and rec.get("student_pdf_sha256") \
+            and rec["student_pdf_sha256"] != pdf_sha["student"]:
+        anchor_drift.append("student_pdf_sha256")
+    if anchor_drift:
+        problems.append(
+            "内容锚已漂移（%s）：验收对象内容真变，自动重签=验收结论转移到"
+            "未验收新内容，拒绝；请重新执行验收流程（T4 验收派发）后自行"
+            "更新本记录" % ", ".join(anchor_drift))
+        return changes, problems
     if "content_digest" in rec:
         _set_field(rec, "content_digest", digest, changes)
     if "student_pdf_sha256" in rec and pdf_sha.get("student"):
@@ -166,7 +249,7 @@ def realign_acceptance(rec, digest, pdf_sha, html_sha, html_content_sha=None):
         if html_content_sha and html_content_sha.get("student"):
             _set_field(rec, evidence.HTML_CONTENT_FIELD,
                        html_content_sha["student"], changes)
-    return changes
+    return changes, problems
 
 
 def realign_agent_call(ev, sha_of):
@@ -196,7 +279,11 @@ def realign_agent_call(ev, sha_of):
 # 重算 agent-calls——T4 台账可能引用 acceptance 文件，须认证对齐后的内容）
 # ---------------------------------------------------------------------------
 def collect_plan(self_dir, digs, compare_sha):
-    """返回 (entries, problems)；entry={path, rel, data, changes}。只读磁盘。"""
+    """返回 (entries, problems)；entry={path, rel, data, changes}。只读磁盘。
+
+    problems 是拒绝清单（高2 内容锚漂移）：带拒绝的记录不入 entries、
+    绝不落盘，由调用方如实报错并要求人工处置。
+    """
     entries, problems = [], []
 
     def _add(rel, aligner):
@@ -204,7 +291,10 @@ def collect_plan(self_dir, digs, compare_sha):
         data = load_json(path)
         if data is None:
             return
-        changes = aligner(data)
+        changes, probs = aligner(data)
+        if probs:
+            problems.extend("%s: %s" % (rel, p) for p in probs)
+            return
         if changes:
             entries.append({"path": path, "rel": rel,
                             "data": data, "changes": changes})
@@ -214,7 +304,8 @@ def collect_plan(self_dir, digs, compare_sha):
         _add(REVIEW_NOTES_REL.replace(os.sep, "/"),
              lambda d: realign_review_notes(
                  d, compare_sha, digs["content_digest"],
-                 digs["pdf_sha256"], digs["html_sha256"]))
+                 digs["pdf_sha256"], digs["html_sha256"],
+                 digs.get("html_content_sha256")))
 
     adir = os.path.join(self_dir, ACCEPTANCE_DIR_REL)
     if os.path.isdir(adir):
@@ -347,7 +438,8 @@ def main(argv=None):
     log("重交付计划: self=%s%s" % (self_dir, "（dry-run，不落盘）"
                                    if args.dry_run else ""))
     print("=" * 64)
-    idx = 0
+    idx = 1
+    log("步骤1: shuffle_options.py（选项打乱先行，镜像 deliver 的 D1 顺序）")
     for name, _cmd in steps[:-1]:
         idx += 1
         log("步骤%d: %s" % (idx, name))
@@ -361,23 +453,27 @@ def main(argv=None):
         log("（--skip-html-smoke：跳过 HTML 离线包浏览器验收，deliver.py 侧仍需 "
             "QCHAIN_ALLOW_SKIP_HTML_SMOKE=1 二次确认）")
 
-    # ---- 步骤 1-2：构建与审读包 ----
-    for name, cmd in steps[:-1]:
-        rc = run_step(name, cmd, args.dry_run)
-        if rc != 0:
-            return rc
-
-    # ---- 步骤 3：证据哈希重对齐 ----
-    log("步骤: 证据哈希重对齐" + ("（dry-run 预演）" if args.dry_run else ""))
-    if args.dry_run:
-        log("[dry-run] 将先运行 shuffle_options.py（镜像 deliver 的 D1 顺序）"
-            "再计算受审摘要；本预演不执行任何子进程、不落盘。")
-    else:
+    # ---- 步骤 1：选项打乱（镜像 deliver 的 D1 顺序：shuffle 先行，build
+    # 再烘焙。旧序 build 先行 → shuffle 重写 .tex 后产物与源分裂，选项修复
+    # 首轮必失配一次）----
+    if not args.dry_run:
         rc = run_step("shuffle_options.py", script_cmd(
             "shuffle_options.py", self_dir,
             "--json", os.path.join(self_dir, SHUFFLE_REPORT_REL)), False)
         if rc not in (0, 1):
             return rc
+
+    # ---- 步骤 2-3：构建与审读包 ----
+    for name, cmd in steps[:-1]:
+        rc = run_step(name, cmd, args.dry_run)
+        if rc != 0:
+            return rc
+
+    # ---- 步骤 4：证据哈希重对齐 ----
+    log("步骤: 证据哈希重对齐" + ("（dry-run 预演）" if args.dry_run else ""))
+    if args.dry_run:
+        log("[dry-run] 正式运行将先运行 shuffle_options.py（镜像 deliver 的 "
+            "D1 顺序）再计算受审摘要；本预演不执行任何子进程、不落盘。")
 
     compare_sha = None
     rn_path = os.path.join(self_dir, REVIEW_NOTES_REL)
@@ -401,6 +497,7 @@ def main(argv=None):
     log("当前受审输入 content_digest=%s…" % digs["content_digest"][:16])
 
     entries, problems = collect_plan(self_dir, digs, compare_sha)
+    refusals = list(problems)
     total = print_plan("digest 对齐清单（review-notes / acceptance）", entries)
     if not args.dry_run:
         for e in entries:
@@ -409,21 +506,54 @@ def main(argv=None):
 
     # 第二遍：agent-calls（须在第一遍落盘后重算，台账可能引用 acceptance）
     ac_entries, ac_problems = collect_agent_call_plan(self_dir)
-    problems.extend(ac_problems)
     total += print_plan("digest 对齐清单（agent-calls 证据台账）", ac_entries)
     if not args.dry_run:
         for e in ac_entries:
             atomic_write_json(e["path"], e["data"])
             log("已对齐写回: %s（%d 处）" % (e["rel"], len(e["changes"])))
-    for p in problems:
+    for p in ac_problems:
         log("[警告] " + p)
     log("digest 对齐合计 %d 处。" % total)
+
+    if refusals:
+        # 高2：内容锚漂移的人工结论记录拒绝自动重签（未落盘）。正式运行
+        # 在此中止（deliver 不执行——已知失配盘面上跑全量门禁只会重复报
+        # 同样的绑定阻断）；dry-run 是纯预演，如实预告后照常返回 0。
+        for p in refusals:
+            log("[拒绝] " + p)
+        if args.dry_run:
+            log("[dry-run] %d 条人工结论记录将被拒绝自动重签（内容锚漂移）；"
+                "正式运行在此中止并退出 1，须人工处置后重跑。" % len(refusals))
+        else:
+            log("共 %d 条人工结论记录因内容锚漂移被拒绝自动重签；请人工处置"
+                "（重新复核/重新验收）后重跑。" % len(refusals))
+            if args.json:
+                summary = {
+                    "schema_version": evidence.SCHEMA_VERSION,
+                    "tool": TOOL_NAME,
+                    "tool_version": TOOL_VERSION,
+                    "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    "scope": {"workdir": self_dir},
+                    "input_digest": digs["content_digest"],
+                    "status": "fail",
+                    "issues": [{"severity": "error", "message": p}
+                               for p in refusals],
+                    "evidence": {
+                        "skip_build": bool(args.skip_build),
+                        "realigned_fields": total,
+                        "realigned_files": [e["rel"] for e in entries + ac_entries],
+                        "refused_realign": True,
+                    },
+                }
+                evidence.write_report(args.json, summary)
+                log("运行摘要已写入 %s" % args.json)
+            return 1
 
     if args.dry_run:
         log("[dry-run] 计划打印完毕，未落盘、未运行 deliver.py。")
         return 0
 
-    # ---- 步骤 4：deliver 全量门禁终审（输出原样透传，退出码透传）----
+    # ---- 步骤 5：deliver 全量门禁终审（输出原样透传，退出码透传）----
     name, cmd = steps[-1]
     log("步骤: %s 全量门禁终审（输出原样透传）" % name)
     rc = run_step(name, cmd, False)
@@ -437,7 +567,8 @@ def main(argv=None):
             "scope": {"workdir": self_dir},
             "input_digest": digs["content_digest"],
             "status": "pass" if rc == 0 else "fail",
-            "issues": [{"severity": "error", "message": p} for p in problems],
+            "issues": [{"severity": "error", "message": p}
+                       for p in ac_problems],
             "evidence": {
                 "skip_build": bool(args.skip_build),
                 "realigned_fields": total,

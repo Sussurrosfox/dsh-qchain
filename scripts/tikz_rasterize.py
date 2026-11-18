@@ -266,7 +266,6 @@ def compile_block(
         "error": None,
         "log_tail": [],
     }
-    png_name = f"{prefix}-{block.index:02d}.png"
     out_base = os.path.join(out_dir, f"{prefix}-{block.index:02d}")
     workdir = tempfile.mkdtemp(prefix="tikz_rasterize_")
     try:

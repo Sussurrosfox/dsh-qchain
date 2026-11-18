@@ -120,8 +120,14 @@ def _stage_label(run, plans):
 
 def progress_snapshot(workdir):
     self_dir = os.path.abspath(workdir)
-    run = pdstate.load_run(self_dir)[0] if os.path.isfile(
-        os.path.join(self_dir, RUN_REL)) else None
+    run = None
+    if os.path.isfile(os.path.join(self_dir, RUN_REL)):
+        try:
+            run = pdstate.load_run(self_dir)[0]
+        except pdstate.RunJsonError:
+            # run.json 损坏：快照工具只读，如实按"无运行数据"降级
+            # （修复动作归 pdstate/人工，不在此处重建覆盖）。
+            run = None
 
     plans = {}
     for rel in (AUTHOR_PLAN_REL, CHECK_PLAN_REL):

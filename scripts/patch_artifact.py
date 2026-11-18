@@ -49,12 +49,10 @@ plan.json 形如::
 from __future__ import annotations
 
 import argparse
-import errno
 import hashlib
 import json
 import os
 import re
-import shutil
 import sys
 import tempfile
 

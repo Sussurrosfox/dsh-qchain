@@ -496,7 +496,7 @@ def check_fillin_leak(name, s, scanned_lines, problems):
     lines = scanned_lines
 
     # 全文件答案清单（供 sectiondialogue 使用）：整文件跨行扫描
-    full_text = "\n".join(strip_comment(l) for l in lines)
+    full_text = "\n".join(strip_comment(ln) for ln in lines)
     all_answers = _scan_fillin_answers_block(full_text)
 
     for b in blocks:
@@ -513,21 +513,18 @@ def check_fillin_leak(name, s, scanned_lines, problems):
             if b["qid"] not in qids:
                 continue  # 已由其他规则报缺失
             item_line = qids[b["qid"]]
-            # 提取该题目块（从 item_line 到下一个一级 \item 或文件末）
-            block_lines = []
-            in_block = False
-            for lineno, raw in enumerate(lines, 1):
-                if lineno == item_line:
-                    in_block = True
-                if in_block and lineno > item_line:
-                    stripped = strip_comment(raw)
-                    # 下一个同级 \item（在 probchain 内）终止扫描范围
-                    if re.search(r"\\item\b", stripped):
-                        break
-                if in_block:
-                    block_lines.append(raw)
+            # 提取该题目块（从 item_line 到下一个 probchain 级 \item 或文件末）。
+            # M11：旧实现在块内逐行裸搜 `\\item\b`，第一个嵌套子 \item
+            # （多小问题的 enumerate 小问）就截断——后半小问的 \fillin
+            # 答案全数漏检。probchain 级题目边界用 scan 阶段栈式判定建好
+            # 的 s["items"]（嵌套子 \item 不在内），下一个一级题目的行号
+            # 即本块终点。
+            next_lines = [it["line"] for it in s["items"]
+                          if it["line"] > item_line]
+            block_end = next_lines[0] if next_lines else len(lines) + 1
+            block_lines = lines[item_line - 1:block_end - 1]
             fillin_answers = _scan_fillin_answers_block(
-                "\n".join(strip_comment(l) for l in block_lines))
+                "\n".join(strip_comment(ln) for ln in block_lines))
 
         if not fillin_answers:
             continue
@@ -725,8 +722,10 @@ def check(workdir):
 
     inputs = sec_inputs(workdir)
     if inputs is None:
+        # 模板文件不是内容切片，退化路径同样排除（与 check_numbering 同口径）
         inputs = sorted(f for f in os.listdir(workdir)
-                        if re.fullmatch(r"sec.*\.tex", f))
+                        if re.fullmatch(r"sec.*\.tex", f)
+                        and f != "sec_template.tex")
     files = [f for f in inputs
              if os.path.exists(os.path.join(workdir, f))]
 
@@ -831,9 +830,13 @@ def check(workdir):
                     "%s:%d: sectiondialogue 台词 %d 句超过上限 %d"
                     "（dialogue_max_section_turns）"
                     % (name, b["start"], b["speakers"], cfg.max_section_turns))
+            # M3：token 级匹配——裸子串 `stem in ln` 会把 sec1 误匹配进
+            # 含 sec10/sec11 的记录行（承接记录看似存在，实际缺失漏检）。
             if coverage and not any(
-                    "dialogue-hook" in l and stem in l
-                    for l in coverage.splitlines()):
+                    "dialogue-hook" in ln
+                    and re.search(r"(?<![0-9A-Za-z_-])%s(?![0-9A-Za-z_-])"
+                                  % re.escape(stem), ln)
+                    for ln in coverage.splitlines()):
                 problems.append(
                     "%s: coverage-map.md 缺少本小节的 dialogue-hook 承接记录"
                     "（记录行须含 dialogue-hook 与小节名 %s）" % (name, stem))
@@ -864,7 +867,11 @@ def check(workdir):
                                        dlg_qid_seen[b["qid"]]))
                 else:
                     dlg_qid_seen[b["qid"]] = "%s:%d" % (name, b["start"])
-                if coverage and b["qid"] not in coverage:
+                # M4：token 级匹配——裸子串 `qid in coverage` 会把 Q1
+                # 误判为已在含 Q10 的登记行中登记（未登记漏检）。
+                if coverage and not re.search(
+                        r"(?<![0-9A-Za-z_-])%s(?![0-9A-Za-z_-])"
+                        % re.escape(b["qid"]), coverage):
                     problems.append("%s:%d: exampledialogue 绑定的 qid “%s” "
                                     "未在 coverage-map.md 登记"
                                     % (name, b["start"], b["qid"]))
@@ -941,7 +948,9 @@ def problem_code(message):
     for rx, code in _PROBLEM_CODES:
         if rx.search(message or ""):
             return code
-    return "DIALOGUE_STRUCTURE"
+    # 兜底对齐 NUMBERING_OTHER 模式：未知问题走显式兜底码，
+    # 而不是伪装成已知的 DIALOGUE_STRUCTURE（issues.CODE_ROUTES 两侧已登记）。
+    return "DIALOGUE_OTHER"
 
 
 def _item(severity, message):

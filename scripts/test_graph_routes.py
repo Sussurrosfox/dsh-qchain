@@ -31,7 +31,6 @@ from langgraph.checkpoint.memory import MemorySaver  # noqa: E402
 from langgraph.graph import END, START  # noqa: E402
 
 import test_t4_review_batch as tb  # noqa: E402
-from workflow import edges as wf_edges  # noqa: E402
 from workflow import graph as wf_graph  # noqa: E402
 from workflow.nodes import t4_review_batch_nodes as t4nodes  # noqa: E402
 

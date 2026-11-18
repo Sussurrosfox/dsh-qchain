@@ -23,7 +23,7 @@ from workflow import issues as iss  # noqa: E402
 
 SCRIPTS_DIR = os.path.join(PLUGIN_ROOT, "scripts")
 CODE_LITERAL = re.compile(
-    r"""["']((?:FIDELITY|LATEX|NUMBERING|DIALOGUE|SEMANTIC|PROVENANCE|SCOPE|BUDGET|CLASSROOM|RENDER)_[A-Z0-9_]+)["']""")
+    r"""["']((?:FIDELITY|LATEX|NUMBERING|DIALOGUE|SEMANTIC|PROVENANCE|PROV|SCOPE|BUDGET|CLASSROOM|RENDER)_[A-Z0-9_]+)["']""")
 
 # 明确不参与路由的码：由门禁内部聚合用，或属于报告分类而非可修复缺陷
 IGNORED = {
@@ -127,3 +127,52 @@ def test_resource_and_environment_codes_are_not_agent():
             assert route.repair_kind == "asset", code
         if code in ("LATEX_FONT_MISSING", "LATEX_ENV_MISSING", "LATEX_CONFIG_FAILED"):
             assert route.repair_kind == "environment", code
+
+
+def test_reroute_literal_chain_and_path_maps_match_recovery_closed_set():
+    """REC-10：reroute_to 闭集的几份手写清单不得漂移。
+
+    ROUTE-02 契约要求路由函数只返回字面量（静态可枚举），因此
+    route_after_shuffle 的改道目标是一份手写字面量链；recovery.REROUTE_TARGETS
+    是第二份闭集；legacy/fast 两张真实编译图的 path_map 是接线清单。
+    全部必须一致——改一处不改其余当场红（运行时 unknown target / 静默吞
+    改道指令都从这里开始）。
+    """
+    import ast
+    import inspect
+    import textwrap
+
+    from langgraph.checkpoint.memory import MemorySaver
+    from workflow import edges as wf_edges
+    from workflow import graph as wf_graph
+    from workflow import recovery as wf_recovery
+
+    closed = set(wf_recovery.REROUTE_TARGETS)
+
+    # ① 字面量改道链 == 闭集
+    src = textwrap.dedent(inspect.getsource(wf_edges.route_after_shuffle))
+    chain = set()
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) \
+                and node.left.id == "target" and isinstance(node.ops[0], ast.Eq):
+            cmp = node.comparators[0]
+            if isinstance(cmp, ast.Constant) and isinstance(cmp.value, str):
+                chain.add(cmp.value)
+    assert chain == closed, (
+        "route_after_shuffle 改道字面量链 %s 与 recovery.REROUTE_TARGETS %s 漂移"
+        % (sorted(chain), sorted(closed)))
+
+    # ② 两张真实编译图的 path_map 均覆盖闭集
+    for label, version in (("legacy", None), ("fast", "faithful-fast-v1")):
+        compiled = wf_graph.create_graph_for_version(
+            version, checkpointer=MemorySaver())
+        ends = set()
+        for src_node, branches in compiled.builder.branches.items():
+            if src_node != "t2_shuffle_options":
+                continue
+            for spec in branches.values():
+                ends |= set(spec.ends)
+        missing = closed - ends
+        assert not missing, (
+            "%s 图 t2_shuffle_options path_map 缺改道目标 %s（ROUTED 状态会在"
+            "运行时抛 unknown target）" % (label, sorted(missing)))

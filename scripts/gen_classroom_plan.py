@@ -256,7 +256,7 @@ def generate_plan_markdown(pdir, rows, cfg):
         md.append(f"- **任务描述**：{r['problem']}")
         md.append(f"- **推荐讲法**：{r['teach_method'] or '引导学生动笔验算，对照前置定义卡展开。'}")
         md.append(f"- **易错警示**：{r['pitfall'] or '关注计算符号与定义域边界。'}")
-        md.append(f"- **讲解支架与对白承接**：若学生在草稿演算中受阻，指引其查看节末 `\\hint` 提示，或回看微知识卡定义。\n")
+        md.append("- **讲解支架与对白承接**：若学生在草稿演算中受阻，指引其查看节末 `\\hint` 提示，或回看微知识卡定义。\n")
 
     if support_rows:
         md.append("## 五、 辅助阅读与背景引入节点\n")

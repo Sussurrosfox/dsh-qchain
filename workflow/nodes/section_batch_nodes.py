@@ -1184,7 +1184,6 @@ def _group_request_spec(
                                      source_assets)
         return spec
     artifacts = [f"{sec}.tex" for sec in scopes]
-    digest_mod = _request_scopes_module()
     scope_inputs = {}
     for sec in scopes:
         text = _section_source_text(state, sec, cfg)
@@ -1806,12 +1805,10 @@ def _verify_requests_from_disk(
             # A16：全部产物未变化时先问「这次派发是否被证据台账认证过」。
             # replan 类阶段逐字重写同一份文件是正确结果，认证过就按 ok 收，
             # 不再判 no_change → HALTED（resume 从 HALTED 是 no-op）。
-            no_change_attested = False
             if status == "no_change":
                 attested, _nc_ev = agent_evidence.no_change_is_attested(
                     self_dir, sec_req, sec_after)
                 if attested:
-                    no_change_attested = True
                     status = "ok"
                     no_change_scopes.append(sec)
             scope_statuses[sec] = status

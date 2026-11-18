@@ -266,10 +266,10 @@ def main():
 
     base_dir, _ = resolve_self_dir(args.input_path)
     print("=" * 60)
-    print(f"[*] 题链工作区初始化完成！")
+    print("[*] 题链工作区初始化完成！")
     print(f"  基准目录 (输入处): {base_dir}")
     print(f"  制成文件工作区:   {self_dir}")
-    print(f"  强制隔离规则:     所有切片(sec*.tex)、卡片(cards.json)、双源PDF及交付物严格位于 self/ 内。")
+    print("  强制隔离规则:     所有切片(sec*.tex)、卡片(cards.json)、双源PDF及交付物严格位于 self/ 内。")
     print("=" * 60)
     return 0
 

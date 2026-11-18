@@ -218,6 +218,27 @@ class POL02_UniqueCarrierCounting(Base):
         self.assertEqual(res.stats["core_task_count"], 13, res.stats)
         self.assertIn("core 核心任务数量超标", "\n".join(res.problems))
 
+    def test_limit_channel_problems_carry_precise_codes(self):
+        """M8：_limit 通道的讲法/易错点/题量超标必须带 code/artifact。
+
+        旧实现 _limit(msg) 只 append 不 _tag——路由拿不到码，只能按
+        category 粗分类或落 _UNCLASSIFIED；修复后逐条可精确分流。
+        """
+        rows = (cov_row("SRC-01", "sec1", "q1", method="待定")
+                + cov_row("SRC-02", "sec1", "q2", pitfall="无")
+                + "".join(cov_row("SRC-%02d" % i, "sec1", "q%d" % i)
+                          for i in range(3, 15)))
+        res = self.budget(rows)
+        codes = sorted(m["code"] for m in res.issue_meta.values())
+        self.assertIn("BUDGET_TEACH_METHOD_MISSING", codes)
+        self.assertIn("BUDGET_PITFALL_MISSING", codes)
+        self.assertIn("BUDGET_CORE_TASK_OVERFLOW", codes)
+        for meta in res.issue_meta.values():
+            self.assertEqual(meta["artifact"], "coverage-map.md")
+        # 这些码必须已登记路由（未登记 → _UNCLASSIFIED HALT）
+        for meta in res.issue_meta.values():
+            self.assertIn(meta["code"], iss.CODE_ROUTES)
+
     def test_same_qid_in_different_sections_counts_twice(self):
         """POL-02：不同 section 的同名 qid 是两个任务。"""
         rows = cov_row("SRC-01", "sec1", "q1") + cov_row("SRC-02", "sec2", "q1")
@@ -274,7 +295,7 @@ class POL03_TeacherSelectionScope(Base):
 
     def test_selected_scope_within_budget_passes_and_original_is_kept(self):
         """POL-03：已选 3 个载体（45 分钟）达标 → 通过，且原文/未选项未被删除。"""
-        rows = self.project(FAST_CFG)
+        self.project(FAST_CFG)
         before = self.read("coverage-map.md")
         self.write_selection([("sec1", "q1"), ("sec2", "q2"), ("sec3", "q3")])
         rc, rep = self.run_tool(cb.main, extra=["--stage", "delivery"])
@@ -301,6 +322,11 @@ class POL03_TeacherSelectionScope(Base):
         rc, rep = self.run_tool(cb.main, extra=["--stage", "delivery"])
         self.assertEqual(rc, 1)
         self.assertIn("课堂教学耗时超标", self.texts(self.errors(rep)))
+        # M8：报告 error 携带精确 code/artifact（路由不按 category 猜文件）
+        overflow = [i for i in self.errors(rep)
+                    if i.get("code") == "BUDGET_LESSON_MINUTES_OVERFLOW"]
+        self.assertTrue(overflow, rep["issues"])
+        self.assertEqual(overflow[0]["artifact"], "coverage-map.md")
 
     def test_strict_selected_scope_that_really_overflows_fails(self):
         """POL-03：strict 下已选范围真实超量（8 题 95 分钟）仍然失败。"""

@@ -166,6 +166,11 @@ def find_deferral(self_dir, *, scope=None, code=None, qid=None, today=None):
 # ---------------------------------------------------------------------------
 
 def _sha256_file(path):
+    """台账口径：读失败返回 ""（与缺失同视为「无摘要」，台账记录不崩）。
+
+    m4：与 evidence.sha256_file 语义**有意不同**（缺失返回 None、读中
+    失败上抛），不得盲目合并。
+    """
     try:
         h = hashlib.sha256()
         with open(path, "rb") as f:
@@ -351,8 +356,8 @@ def main(argv=None):
     r.add_argument("--id", required=True)
     r.add_argument("--by", required=True)
 
-    l = sub.add_parser("list", parents=[common], help="列出两种台账")
-    l.add_argument("--self", dest="self_dir", required=True)
+    lp = sub.add_parser("list", parents=[common], help="列出两种台账")
+    lp.add_argument("--self", dest="self_dir", required=True)
 
     args = ap.parse_args(argv)
     as_json = bool(getattr(args, "json", False))

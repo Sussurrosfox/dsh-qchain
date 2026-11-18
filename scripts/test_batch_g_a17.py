@@ -122,6 +122,26 @@ class TSplitOptions(unittest.TestCase):
     def test_plain_options_unchanged(self):
         self.assertEqual(cn.split_options("0/1/2"), ["0", "1", "2"])
 
+    def test_fullwidth_slash_splits_too(self):
+        """M10：全角 ／ 与半角 / 同权——渲染层早已双兼容（compare_versions
+        A23 / render_smoke.OPTION_GROUP_RE），解析层不得只认半角把
+        [甲／乙／丙] 当成单个选项。"""
+        self.assertEqual(cn.split_options("甲／乙／丙"), ["甲", "乙", "丙"])
+
+    def test_fullwidth_slash_respects_bracket_protection(self):
+        """M10：全角分隔下的 [] 嵌套保护不变——区间内的半角 / 仍不切。"""
+        self.assertEqual(
+            cn.split_options("[0,\\pi/2]／[0,\\pi]"),
+            ["[0,\\pi/2]", "[0,\\pi]"])
+
+    def test_mixed_separators_split(self):
+        """M10：混用半角/全角也能切（LLM 出稿的真实形态）。"""
+        self.assertEqual(cn.split_options("甲/b／丙"), ["甲", "b", "丙"])
+
+    def test_comma_separator_not_aliased(self):
+        """M10：别名只限 / → ／；逗号通道保持原语义。"""
+        self.assertEqual(cn.split_options("a，b", ","), ["a，b"])
+
 
 class TFillinGate(unittest.TestCase):
     """门禁层：修好后不再误报，且该抓的仍然抓得到。"""

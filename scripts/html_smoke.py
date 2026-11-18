@@ -220,7 +220,7 @@ def probe_browser(timeout_s=None, browser_path=None, candidates=None):
         return False, "浏览器启动探测无法执行: %s" % exc
     out = (proc.stdout or "") + (proc.stderr or "")
     if proc.returncode == 0:
-        line = [l for l in out.splitlines() if l.startswith("[html_smoke] 可用浏览器")]
+        line = [ln for ln in out.splitlines() if ln.startswith("[html_smoke] 可用浏览器")]
         return True, (line[0] if line else "[html_smoke] 可用浏览器")
     kind, hint = classify_launch_failure(out)
     if kind == "pipe":

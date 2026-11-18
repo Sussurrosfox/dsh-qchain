@@ -182,69 +182,125 @@ class TestRealign(FixtureMixin):
     def _digs(self):
         return redeliver.current_digests(self.self_dir)
 
-    def test_review_notes_realign(self):
+    def _fresh_notes(self, cmp_sha, digs):
+        """内容锚与当前一致、仅渲染层字节漂移的复核记录（人工已重审）。"""
+        data = redeliver.load_json(
+            os.path.join(self.self_dir, ".pd", "review-notes.json"))
+        data["compare_report_sha256"] = cmp_sha
+        data["input_digest"] = digs["content_digest"]
+        data["pdf_sha256"] = dict(digs["pdf_sha256"])
+        # 渲染层漂移：html 字节是旧的（GENERATED_AT 类变动），内容未变
+        data["html_sha256"] = {"student": STALE, "teacher": STALE}
+        return data
+
+    def test_review_notes_anchor_drift_refused(self):
+        """高2：内容锚漂移（夹具全 STALE）→ 拒绝自动重签，记录原地不动。"""
         path = os.path.join(self.self_dir, ".pd", "review-notes.json")
         before = redeliver.load_json(path)
         original = copy.deepcopy(before)
         cmp_sha = evidence.sha256_file(
             os.path.join(self.self_dir, ".pd", "reports", "compare.json"))
         digs = self._digs()
-        changes = redeliver.realign_review_notes(
+        changes, problems = redeliver.realign_review_notes(
             before, cmp_sha, digs["content_digest"],
             digs["pdf_sha256"], digs["html_sha256"])
 
-        # 六处 digest 全部更新为真值
-        self.assertEqual(before["compare_report_sha256"], cmp_sha)
-        self.assertEqual(before["input_digest"], digs["content_digest"])
-        self.assertEqual(before["pdf_sha256"]["student"],
-                         sha256_bytes(self.STUDENT_PDF))
-        self.assertEqual(before["pdf_sha256"]["teacher"],
-                         sha256_bytes(self.TEACHER_PDF))
-        self.assertEqual(before["html_sha256"]["student"],
-                         sha256_bytes(self.STUDENT_HTML))
-        self.assertEqual(before["html_sha256"]["teacher"],
-                         sha256_bytes(self.TEACHER_HTML))
-        self.assertEqual(len(changes), 6)
-        # 其余字段（含 decisions 复核原文）逐字节不动
-        self.assertEqual(before["decisions"], original["decisions"])
-        self.assertEqual(before["schema_version"], original["schema_version"])
+        self.assertEqual(changes, [], "内容锚漂移时不得有任何自动重签")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("内容锚已漂移", problems[0])
+        self.assertIn("compare_report_sha256", problems[0])
+        self.assertIn("input_digest", problems[0])
+        self.assertIn("pdf_sha256.student", problems[0])
+        # 整份人工复核记录逐字节不动（含 STALE 旧锚与 decisions 原文）
+        self.assertEqual(before, original)
 
-    def test_review_notes_noop_when_fresh(self):
-        path = os.path.join(self.self_dir, ".pd", "review-notes.json")
-        data = redeliver.load_json(path)
+    def test_review_notes_render_layer_resign(self):
+        """内容锚未漂移 → html 字节 + A24 内容身份可自动重签。"""
         cmp_sha = evidence.sha256_file(
             os.path.join(self.self_dir, ".pd", "reports", "compare.json"))
         digs = self._digs()
-        redeliver.realign_review_notes(data, cmp_sha, digs["content_digest"],
-                                       digs["pdf_sha256"], digs["html_sha256"])
+        data = self._fresh_notes(cmp_sha, digs)
+        original = copy.deepcopy(data)
+        changes, problems = redeliver.realign_review_notes(
+            data, cmp_sha, digs["content_digest"],
+            digs["pdf_sha256"], digs["html_sha256"],
+            digs.get("html_content_sha256"))
+
+        self.assertEqual(problems, [])
+        # 4 处：html 字节 ×2 + html_content_sha256 ×2（A24 内容身份重盖章）
+        self.assertEqual(len(changes), 4)
+        self.assertEqual(data["html_sha256"]["student"],
+                         sha256_bytes(self.STUDENT_HTML))
+        self.assertEqual(data["html_sha256"]["teacher"],
+                         sha256_bytes(self.TEACHER_HTML))
+        self.assertEqual(data["html_content_sha256"]["student"],
+                         evidence.html_student_content_digest(
+                             os.path.join(self.self_dir, "student.html")))
+        self.assertEqual(data["html_content_sha256"]["teacher"],
+                         evidence.html_student_content_digest(
+                             os.path.join(self.self_dir, "teacher.html")))
+        # 内容锚与复核原文不动
+        for k in ("compare_report_sha256", "input_digest", "pdf_sha256",
+                  "decisions", "schema_version"):
+            self.assertEqual(data[k], original[k])
+
+    def test_review_notes_noop_when_fresh(self):
+        cmp_sha = evidence.sha256_file(
+            os.path.join(self.self_dir, ".pd", "reports", "compare.json"))
+        digs = self._digs()
+        data = self._fresh_notes(cmp_sha, digs)
+        data["html_sha256"] = dict(digs["html_sha256"])
+        first = redeliver.realign_review_notes(
+            data, cmp_sha, digs["content_digest"],
+            digs["pdf_sha256"], digs["html_sha256"],
+            digs.get("html_content_sha256"))
+        self.assertEqual(first, ([], []), "新鲜记录首轮对齐应为零变更")
         again = redeliver.realign_review_notes(
             data, cmp_sha, digs["content_digest"],
-            digs["pdf_sha256"], digs["html_sha256"])
-        self.assertEqual(again, [], "已新鲜的记录二次对齐应为零变更（幂等）")
+            digs["pdf_sha256"], digs["html_sha256"],
+            digs.get("html_content_sha256"))
+        self.assertEqual(again, ([], []), "已新鲜的记录二次对齐应为零变更（幂等）")
 
-    def test_acceptance_realign(self):
+    def test_acceptance_anchor_drift_refused(self):
+        """高2：验收记录内容锚漂移 → 拒绝自动重签，记录原地不动。"""
         path = os.path.join(self.self_dir, ".pd", "acceptance", "sec1.json")
         rec = redeliver.load_json(path)
         original = copy.deepcopy(rec)
         digs = self._digs()
-        changes = redeliver.realign_acceptance(
+        changes, problems = redeliver.realign_acceptance(
             rec, digs["content_digest"], digs["pdf_sha256"], digs["html_sha256"],
             digs.get("html_content_sha256"))
+        self.assertEqual(changes, [], "内容锚漂移时不得有任何自动重签")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("内容锚已漂移", problems[0])
+        self.assertIn("content_digest", problems[0])
+        self.assertIn("student_pdf_sha256", problems[0])
+        self.assertEqual(rec, original, "验收记录原地不动")
 
-        self.assertEqual(rec["content_digest"], digs["content_digest"])
-        self.assertEqual(rec["student_pdf_sha256"],
-                         sha256_bytes(self.STUDENT_PDF))
+    def test_acceptance_render_layer_resign(self):
+        """内容锚未漂移 → student html 字节 + A24 内容身份自动重签。"""
+        digs = self._digs()
+        rec = redeliver.load_json(
+            os.path.join(self.self_dir, ".pd", "acceptance", "sec1.json"))
+        # 人工已重新验收（内容锚更新为当前），仅渲染层字节漂移
+        rec["content_digest"] = digs["content_digest"]
+        rec["student_pdf_sha256"] = digs["pdf_sha256"]["student"]
+        original = copy.deepcopy(rec)
+        changes, problems = redeliver.realign_acceptance(
+            rec, digs["content_digest"], digs["pdf_sha256"],
+            digs["html_sha256"], digs.get("html_content_sha256"))
+        self.assertEqual(problems, [])
+        # 2 处：student_html_sha256 字节 + A24 内容身份
+        self.assertEqual(len(changes), 2)
         self.assertEqual(rec["student_html_sha256"],
                          sha256_bytes(self.STUDENT_HTML))
-        # A24：内容身份与字节哈希一起重盖章（4 项 = content_digest + pdf +
-        # html 字节 + html 内容身份）；审读记录原文仍不动
         self.assertEqual(rec[evidence.HTML_CONTENT_FIELD],
                          evidence.html_student_content_digest(
                              os.path.join(self.self_dir, "student.html")))
-        self.assertEqual(len(changes), 4)
         # 审读记录原文与其他字段不动
         for k in ("scope", "reviewed_qids", "conclusion", "reviewer_role",
-                  "stage1_record", "stage2_record", "issues", "schema_version"):
+                  "stage1_record", "stage2_record", "issues", "schema_version",
+                  "content_digest", "student_pdf_sha256"):
             self.assertEqual(rec[k], original[k])
 
     def test_agent_call_realign(self):
@@ -273,10 +329,24 @@ class TestRealign(FixtureMixin):
                          "缺失产物的旧 digest 不得被改写（留作诚实失败信号）")
 
     def test_collect_and_apply_plan_end_to_end(self):
-        """夹具全量：collect_plan + apply + agent-calls 二遍，断言幂等。"""
+        """人工重审（内容锚更新）后 collect+apply 全链 + 幂等二遍。"""
         digs = self._digs()
         cmp_sha = evidence.sha256_file(
             os.path.join(self.self_dir, ".pd", "reports", "compare.json"))
+        # 夹具是"内容锚全漂移"的旧记录——先模拟人工重新复核/重新验收
+        # （高2 守卫：内容锚只能由人工更新），此后 realign 只补渲染层。
+        notes_path = os.path.join(self.self_dir, ".pd", "review-notes.json")
+        notes = redeliver.load_json(notes_path)
+        notes["compare_report_sha256"] = cmp_sha
+        notes["input_digest"] = digs["content_digest"]
+        notes["pdf_sha256"] = dict(digs["pdf_sha256"])
+        redeliver.atomic_write_json(notes_path, notes)
+        rec_path = os.path.join(self.self_dir, ".pd", "acceptance", "sec1.json")
+        rec = redeliver.load_json(rec_path)
+        rec["content_digest"] = digs["content_digest"]
+        rec["student_pdf_sha256"] = digs["pdf_sha256"]["student"]
+        redeliver.atomic_write_json(rec_path, rec)
+
         entries, problems = redeliver.collect_plan(self.self_dir, digs, cmp_sha)
         self.assertEqual(problems, [])
         self.assertEqual(len(entries), 2)  # review-notes + acceptance/sec1
@@ -287,17 +357,22 @@ class TestRealign(FixtureMixin):
         self.assertEqual(len(ac_entries), 1)
         for e in ac_entries:
             redeliver.atomic_write_json(e["path"], e["data"])
-        # 落盘后盘面应全新：evidence.validate_* 口径的 digest 全部一致
-        notes = redeliver.load_json(
-            os.path.join(self.self_dir, ".pd", "review-notes.json"))
-        self.assertEqual(notes["input_digest"], digs["content_digest"])
-        rec = redeliver.load_json(
-            os.path.join(self.self_dir, ".pd", "acceptance", "sec1.json"))
-        self.assertEqual(rec["content_digest"], digs["content_digest"])
+        # 落盘后盘面应全新：字节 + A24 内容身份双绑
+        notes = redeliver.load_json(notes_path)
+        self.assertEqual(notes["html_sha256"], digs["html_sha256"])
+        self.assertEqual(notes["html_content_sha256"],
+                         digs["html_content_sha256"])
+        rec = redeliver.load_json(rec_path)
+        self.assertEqual(rec["student_html_sha256"],
+                         digs["html_sha256"]["student"])
+        self.assertEqual(rec[evidence.HTML_CONTENT_FIELD],
+                         digs["html_content_sha256"]["student"])
         # 幂等：第二遍 collect 应为空
-        entries2, _ = redeliver.collect_plan(self.self_dir, digs, cmp_sha)
-        ac2, _ = redeliver.collect_agent_call_plan(self.self_dir)
+        entries2, problems2 = redeliver.collect_plan(
+            self.self_dir, digs, cmp_sha)
         self.assertEqual(entries2, [])
+        self.assertEqual(problems2, [])
+        ac2, _ = redeliver.collect_agent_call_plan(self.self_dir)
         self.assertEqual(ac2, [])
 
 

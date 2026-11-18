@@ -12,7 +12,6 @@
 2. main.tex 扫不出时回落磁盘实存 sec*.tex（宁可多查不可少查）；
 3. 两条路都空时**三个门禁各自硬失败**（*_NO_SECTIONS），不再静默通过。
 """
-import json
 import os
 import shutil
 import sys

@@ -14,7 +14,6 @@ build.py — 题链统一构建器：XeLaTeX PDF 编译 + HTML 卡片牌组渲�
 退出码: 0=通过, 1=编译或渲染验收失败, 2=缺少依赖或输入。
 """
 import argparse
-import hashlib
 import os
 import re
 import shutil

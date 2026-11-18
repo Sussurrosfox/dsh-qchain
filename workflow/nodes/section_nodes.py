@@ -8,7 +8,7 @@ import json
 import os
 import re
 from typing import Dict, Any, List, Optional
-from ..state import ShrinkCoursewareState, GateReport
+from ..state import ShrinkCoursewareState
 from ..adapters.script_runner import ScriptRunner
 from .agent_nodes import build_request, write_request_file, run_dispatch
 
@@ -422,7 +422,6 @@ def _import_direct_candidate(self_dir: str, active_sec: str, runner: ScriptRunne
     取代旧版绕过契约的"直接就绪模式"。契约任一环节不符仍由 submit 拒绝。
     """
     import hashlib
-    import shutil as _shutil
 
     run_json_path = os.path.join(self_dir, ".pd", "run.json")
     direct_path = os.path.join(self_dir, f"{active_sec}.tex")
