@@ -431,6 +431,16 @@ def check_budget_project(pdir, stage="planning"):
                         problems.append(msg)
                         coverage_problems.append(msg)
 
+                narratives = est_data.get("_narrative_carriers", [])
+                if narratives:
+                    keys = sorted({f"{n['node_id']}→{n['qid']}" for n in narratives})
+                    warnings.append(
+                        "coverage-map 下列节点以叙述段为载体"
+                        f"（{len(keys)} 个）：{'、'.join(keys)}；"
+                        "对应 qid 在切片内确有 `% qid:` 锚点但不是 probchain 一级题目，"
+                        "因此不参与课堂题量/时长统计（属合法形态，非拼写错误）。"
+                    )
+
                 # TeX 侧多余题目检查：TeX 中有 qid 但 coverage-map 未列出
                 tex_qids = set()
                 sec_cache = {}

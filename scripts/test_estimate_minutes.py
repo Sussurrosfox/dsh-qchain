@@ -500,6 +500,104 @@ class TestEstimateMinutes(unittest.TestCase):
         self.assertIn("p-sec2-1", qid_map)
         self.assertEqual(qid_map["p-sec2-1"]["sub_items"], 2)
 
+    def test_12_box_items_are_not_questions(self):
+        """12. 无 probchain 的叙述切片：内容盒内 \item 与无作答载体的列表项都不是题目。"""
+        sec0_tex = r"""\section*{I 开篇}
+
+\begin{microknowledge}[阅读约定]
+\begin{enumerate}
+  \item 本模块只讨论有限生成空间。
+  \item 记号 $(\bm v_k)$ 用于简记一族向量。
+\end{enumerate}
+\end{microknowledge}
+
+本节延伸阅读：
+\begin{enumerate}
+  \item \textit{Algebra}, Artin, chapter 3；
+  \item \textit{Linear Algebra Done Right}, Axler, chapter 1--2。
+\end{enumerate}
+
+\begin{knowledgebox}[本节结论]
+\begin{enumerate}
+  \item 主线由四个问题串成。
+\end{enumerate}
+\end{knowledgebox}
+"""
+        self._write_file("sec0.tex", sec0_tex)
+        tasks = task_struct.parse_section_structure(sec0_tex)
+        self.assertEqual(tasks, [], "内容盒/参考文献列表不应产生题目单元")
+
+    def test_13_legacy_task_needs_answer_carrier(self):
+        """13. 旧式切片里带作答载体的 \item 仍算题目（豁免不能过头）。"""
+        legacy_tex = r"""\section*{I 旧式切片}
+% qid: old-1
+\item 计算 $1+1=$ \fillin[$2$]{10mm}[1/2/3]
+\ansspace{1cm}
+"""
+        tasks = task_struct.parse_section_structure(legacy_tex)
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["qid"], "old-1")
+        self.assertGreaterEqual(tasks[0]["sub_fillins"], 1)
+
+    def test_14_narrative_qid_anchor_not_fallback(self):
+        """14. qid 锚点挂在叙述段（切片内确有 `% qid:` 但非一级题目）不计兜底错配。"""
+        self._write_file(
+            "config.yaml",
+            "opening_minutes: 5\nclosing_minutes: 5\nbuffer_minutes: 5\n",
+        )
+        sec3_tex = r"""\begin{probchain}
+% qid: sec3-q1
+\item 题一 \fillin[$1$]{10mm}[1/2/3]
+\end{probchain}
+
+% qid: sec3-q5
+关于“高维”还有一则旁白，本节不据此新增断言。
+"""
+        self._write_file("sec3.tex", sec3_tex)
+        self._write_file(
+            "coverage-map.md",
+            "| 原文节点 | 学案位置 | 学习目标 | 对应问题/材料 | delivery_role "
+            "| practice_mode | carrier_qid | planned_minutes | 是否同知识点首题 "
+            "| 预计时间 | 推荐讲法 | 易错点 | 来源 |\n"
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+            "| SRC-001 | sec3 | 题一 | sec3-q1 | core | guided | | | 是 | "
+            "| 讲解 | 易错 | s |\n"
+            "| SRC-002 | sec3 | 旁白 | sec3-q5 | self-study | guided | | | 否 | "
+            "| 讲解 | 易错 | s |\n",
+        )
+        report = estimate_minutes.estimate_project(
+            self.test_dir, json_path=os.path.join(self.test_dir, "estimate.json"))
+        self.assertEqual(report.get("_fallback_matches"), [], "叙述锚点不应产生顺序兜底")
+        narratives = report.get("_narrative_carriers") or []
+        self.assertEqual([n["qid"] for n in narratives], ["sec3-q5"])
+
+    def test_15_unknown_qid_still_falls_back(self):
+        """15. 切片内根本没有该 qid 锚点时仍按顺序兜底（防拼写错误被放过）。"""
+        self._write_file(
+            "config.yaml",
+            "opening_minutes: 5\nclosing_minutes: 5\nbuffer_minutes: 5\n",
+        )
+        sec3_tex = r"""\begin{probchain}
+% qid: sec3-q1
+\item 题一 \fillin[$1$]{10mm}[1/2/3]
+\end{probchain}
+"""
+        self._write_file("sec3.tex", sec3_tex)
+        self._write_file(
+            "coverage-map.md",
+            "| 原文节点 | 学案位置 | 学习目标 | 对应问题/材料 | delivery_role "
+            "| practice_mode | carrier_qid | planned_minutes | 是否同知识点首题 "
+            "| 预计时间 | 推荐讲法 | 易错点 | 来源 |\n"
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+            "| SRC-001 | sec3 | 题一 | sec3-q9 | core | guided | | | 是 | "
+            "| 讲解 | 易错 | s |\n",
+        )
+        report = estimate_minutes.estimate_project(
+            self.test_dir, json_path=os.path.join(self.test_dir, "estimate.json"))
+        fallbacks = report.get("_fallback_matches") or []
+        self.assertEqual(len(fallbacks), 1)
+        self.assertEqual(fallbacks[0]["expected_qid"], "sec3-q9")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

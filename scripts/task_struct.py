@@ -38,9 +38,37 @@ RE_QID_LINE = re.compile(r"^[ \t]*%[ \t]*qid:[ \t]*([^\s%]+)")
 
 # 列表环境与题目 token
 LIST_ENVS = ("enumerate", "itemize", "description", "choices", "tasks")
+
+# 内容盒环境（学生可见的叙述/导读/结论框与教师区）：其中的 enumerete/items
+# 是排版用列表项，**不是题目**。旧实现在无 probchain 的切片里把所有
+# `\item` 都当成一级大题，于是 sec0 这类纯叙述开篇会凭空产出 5 道“题目”
+# （qid=None），进而让 estimate_minutes 的顺序兜底误判、check_budget 报
+# 「qid 未精确匹配」。这里显式排除内容盒内部的列表项。
+BOX_ENVS = (
+    "microknowledge",
+    "knowledgebox",
+    "solution",
+    "teacherNote",
+    "center",
+    "definition",
+    "theorem",
+    "proposition",
+    "lemma",
+    "corollary",
+    "example",
+    "remark",
+    "note",
+)
 TOKEN = re.compile(
     r"\\(begin|end)\{([a-zA-Z*]+)\}"  # 1=kind 2=env
     r"|\\item\b"  # 列表/题目项
+)
+
+# 旧式切片（无 probchain）里判「这真的是题目」的特征：题目必有作答载体或题型
+# 标注。纯 \item 列表（参考文献、阅读清单、阅读约定条目）没有这些特征，不应
+# 被当成题目参与题量/时长统计。
+RE_TASK_HINT = re.compile(
+    r"\\fillin|\\qtype|\\practicemode|\\ansspace|\\ansline|\\begin\{solution\}"
 )
 
 
@@ -252,6 +280,12 @@ def parse_section_structure(tex_content, expected_qids=None):
                                 cur_q["sub_items"] += 1
                 else:
                     list_depth = sum(1 for e in stack if e[0] in LIST_ENVS)
+                    in_box = any(e[0] in BOX_ENVS for e in stack)
+                    if in_box:
+                        # 内容盒（microknowledge/knowledgebox/…）内的列表项不是题目：
+                        # 既不开新题，也不计小问（旧实现会在无 probchain 的
+                        # 叙述切片里把它们当成 qid=None 的一级大题）。
+                        continue
                     if list_depth <= 1:
                         if cur_q:
                             cur_q["end"] = tok_pos
@@ -281,6 +315,14 @@ def parse_section_structure(tex_content, expected_qids=None):
         q_start = q["start"]
         q_end = q["end"]
         matched_qid = q["qid"]
+
+        # 旧式切片（无 probchain）里的裸 \item 只有带作答载体/题型标注才算题目：
+        # 参考文献、阅读清单这类列表项不参与题量与时长统计。
+        if not has_probchain:
+            _span = tex_content[q_start:q_end]
+            if not matched_qid and not RE_TASK_HINT.search(_span):
+                prev_end = q_end
+                continue
 
         # 若未从源码中提取出 qid，尝试按顺序从 expected_qids 取
         if not matched_qid and expected_qids and idx < len(expected_qids):
