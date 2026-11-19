@@ -118,7 +118,15 @@ def _patch_for(action: str, *, self_dir: str, target: Optional[str],
              "routing_action": "PROCEED"}
 
     if action == "abandon_dispatch":
-        cur = str(halt_state.get("pending_dispatch") or "")
+        # 挂起单在 state 里是**字典**（{dispatch_id, stage, role, artifacts, ...}），
+        # 不是路径字符串。直接 str() 整个字典会让下面的 basename 比对永远不等，
+        # 于是合法撤销也被判"不一致（拒绝撤销别的单）"——撤单入口事实上失效。
+        raw = halt_state.get("pending_dispatch") or ""
+        if isinstance(raw, dict):
+            cur = str(raw.get("dispatch_id") or raw.get("id")
+                      or raw.get("path") or "")
+        else:
+            cur = str(raw)
         want = str(dispatch_id or "")
         # 精确比对派发单 id（basename 可能带 .json 后缀）。
         # 子串包含会把 want="dsp-1" 误认成挂起的 "dsp-12.json"——防误撤变成误放行。

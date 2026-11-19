@@ -128,6 +128,29 @@ class RecoveryTest(unittest.TestCase):
         with self.assertRaises(rec.RecoveryError):
             self._recover(action="abandon_dispatch", dispatch_id="dsp-OTHER")
 
+    # -- REC-05b：pending_dispatch 在生产里是**字典**而非路径串 ----------
+    # 回归动机：state 里挂起单形如 {dispatch_id, stage, role, artifacts, ...}。
+    # 旧实现 str() 整个字典再做 basename 比对，永远不等 → 合法撤销被判
+    # "不一致（拒绝撤销别的单）"，撤单入口事实上不可用（实测卡在 T1 误派单）。
+    def test_abandon_dispatch_accepts_dict_pending(self):
+        self._seed({"pending_dispatch": {
+            "dispatch_id": "dsp-real", "stage": "T1_SOURCE_AUDIT",
+            "role": "来源审计专员（source-auditor）",
+            "artifacts": ["source-map.md"], "batch_id": "bat-x"}})
+        led = self._recover(action="abandon_dispatch", dispatch_id="dsp-real",
+                            reason="契约缺口已由门禁修复，重派只会重复同一形态")
+        self.assertTrue(led["applied"])
+        st = self._state()
+        self.assertIsNone(st.get("pending_dispatch"))
+        self.assertEqual(st.get("stage"), "T3_CHECKS_PENDING")
+
+    def test_abandon_dispatch_refuses_dict_of_other_dispatch(self):
+        self._seed({"pending_dispatch": {"dispatch_id": "dsp-real",
+                                         "stage": "T1_SOURCE_AUDIT"}})
+        with self.assertRaises(rec.RecoveryError) as ctx:
+            self._recover(action="abandon_dispatch", dispatch_id="dsp-OTHER")
+        self.assertIn("拒绝撤销别的单", str(ctx.exception))
+
     # -- REC-06 ----------------------------------------------------------
     def test_relax_budget_only_raises_limits(self):
         led = self._recover(action="relax_budget", budgets={"per_scope": 8,
