@@ -181,6 +181,155 @@ def generated_reason(project_root: str, abspath: str) -> Optional[str]:
     return None
 
 
+#: 参与引用解析的 TeX 源扩展名（\input/\include 只在这些文件中扫描）
+EXPANDABLE_TEX_SUFFIXES = (".tex", ".ltx", ".sty", ".cls")
+
+#: \input 引用展开的最大深度（防病态嵌套/自引用深度爆炸）
+MAX_INPUT_EXPANSION_DEPTH = 12
+
+_RE_INPUT_REF = re.compile(r"\\(?:input|include)\s*\{([^{}]+)\}")
+
+
+def _iter_tex_input_refs(path: str) -> List[str]:
+    """逐行产出 TeX 文件中的 \\input{...}/\\include{...} 引用名（保序去重）。
+
+    整行注释（% 开头）不解析——注释掉的 \\input 是作者废弃的草稿，不是
+    装配依赖（与 check_pedagogy 的剥注入口径一致）。
+    """
+    names: List[str] = []
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            for line in f:
+                if line.lstrip().startswith("%"):
+                    continue
+                for m in _RE_INPUT_REF.finditer(line):
+                    name = m.group(1).strip()
+                    if name and name not in names:
+                        names.append(name)
+    except OSError:
+        pass
+    return names
+
+
+def _resolve_tex_ref(ref_dir: str, project_root: str, name: str) -> Optional[str]:
+    """解析单个 \\input/\\include 引用的绝对路径；找不到返回 None。
+
+    无扩展名按 LaTeX 惯例补 .tex；相对引用文件目录优先，其次 project_root。
+    """
+    candidates = [name if os.path.splitext(name)[1] else name + ".tex"]
+    for base in (ref_dir, project_root):
+        for cand in candidates:
+            full = cand if os.path.isabs(cand) else os.path.join(base, cand)
+            if os.path.isfile(full):
+                return os.path.abspath(full)
+    return None
+
+
+def expand_input_refs(project_root: str, source_files: Any,
+                      *, max_depth: int = MAX_INPUT_EXPANSION_DEPTH
+                      ) -> Tuple[List[str], List[str]]:
+    """展开原材料清单中的 \\input/\\include 引用闭包（F2 覆盖缺口根因修复）。
+
+    背景：beamer/专著主文件常以 ``\\input{sections/01-...}`` 装配真实内容。
+    旧契约只登记主文件 → source-inventory 只有骨架级单元 → T1 治理地图
+    如实判"正文数学内容无 source_id 支撑、不得先行写入" → T2 依地图裁正文，
+    整条 run 在与自家地图打仗。本函数在 Phase 0 冻结前把引用闭包并入清单，
+    让契约覆盖真实装配面。
+
+    规则（每条跳过都留 note，绝不静默）：
+    - 只对 .tex/.ltx/.sty/.cls 源解析引用（markdown 等不解析）；
+    - 引用相对引用文件目录解析，找不到再试 project_root（无扩展名补 .tex）；
+    - 引用逃出 project_root / 命中生成物（generated_reason）：跳过；
+    - 引用缺失：跳过并告警（LaTeX 条件装配可能合法缺失，不硬拒契约）；
+    - normcase(abspath) 去重防环；深度超过 max_depth 不再深挖。
+
+    返回 (expanded_raw_paths, notes)：前者为原始条目（保持用户顺序）+
+    自动补录条目（发现顺序），供 build_source_manifest 直接登记；后者为
+    history/Phase 0 载荷展示的人可读说明（空列表 = 无任何展开动作）。
+    """
+    project_root = os.path.abspath(project_root or ".")
+    raw_entries = _split_list(source_files)
+    out: List[str] = []
+    notes: List[str] = []
+    seen: Dict[str, str] = {}
+
+    # 1) 原始条目先行登记（用户显式路径保持原样与顺序，缺失留给
+    #    build_source_manifest 以 SOURCE_MISSING 硬拒——这里不越权代答）。
+    for raw in raw_entries:
+        abs_path = os.path.abspath(_abspath(project_root, raw))
+        key = os.path.normcase(abs_path)
+        if key in seen:
+            continue
+        seen[key] = raw
+        out.append(raw)
+
+    # 2) BFS 展开引用闭包（原始条目与补录条目一视同仁地递归）。
+    queue: List[Tuple[str, int]] = [
+        (os.path.abspath(_abspath(project_root, raw)), 0)
+        for raw in raw_entries
+        if os.path.isfile(os.path.abspath(_abspath(project_root, raw)))
+        and str(_abspath(project_root, raw)).lower().endswith(
+            EXPANDABLE_TEX_SUFFIXES)
+    ]
+    auto_enrolled: List[str] = []
+    while queue:
+        ref_file, depth = queue.pop(0)
+        for name in _iter_tex_input_refs(ref_file):
+            resolved = _resolve_tex_ref(
+                os.path.dirname(ref_file), project_root, name)
+            if resolved is None:
+                notes.append(
+                    "引用 %r 未找到，跳过（若该内容必需请显式列入 source_files）"
+                    % name)
+                continue
+            key = os.path.normcase(resolved)
+            if key in seen:
+                continue
+            reason = generated_reason(project_root, resolved)
+            if reason:
+                notes.append("引用 %r 命中生成物（%s），跳过" % (name, reason))
+                continue
+            try:
+                rel = os.path.relpath(resolved, project_root)
+            except ValueError:
+                rel = ".."
+            if rel.startswith(".."):
+                notes.append(
+                    "引用 %r 逃出工程根（%s），跳过"
+                    % (name, _display_path(project_root, resolved)))
+                continue
+            if depth + 1 > max_depth:
+                notes.append(
+                    "展开深度达上限 %d，%r 引用的 %r 不再补录"
+                    % (max_depth, _display_path(project_root, ref_file), name))
+                continue
+            seen[key] = resolved
+            disp = _display_path(project_root, resolved)
+            out.append(disp)
+            auto_enrolled.append(disp)
+            if resolved.lower().endswith(EXPANDABLE_TEX_SUFFIXES):
+                queue.append((resolved, depth + 1))
+
+    if auto_enrolled:
+        notes.insert(0, "已按 \\input/\\include 引用自动补录 %d 个内容文件: %s"
+                     % (len(auto_enrolled), "、".join(auto_enrolled)))
+    return out, notes
+
+
+def preview_default_sources(project_root: str, input_path: Any) -> Dict[str, Any]:
+    r"""Phase 0 载荷的缺省清单预演（纯只读：不落盘、不改变任何契约值）。
+
+    展示"若用户不带 source_files 确认，将登记哪些文件"——含 \input 引用
+    闭包预演，使自动补录在真人确认前可见、可否决（换清单=显式给 source_files）。
+    """
+    raw_entries = _split_list(input_path)
+    expanded, notes = expand_input_refs(project_root, raw_entries)
+    return {
+        "default_paths": expanded if expanded else raw_entries,
+        "input_expansion_notes": notes,
+    }
+
+
 def build_source_manifest(*, project_root: str, self_dir: str = "",
                           source_files: Any = None,
                           excluded_sources: Any = None,

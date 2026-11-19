@@ -637,7 +637,7 @@ def node_t1_request_coverage_plan(state: ShrinkCoursewareState) -> Dict[str, Any
             "source_map": _source_map_brief(self_dir),
         },
         history_line="T1[coverage-planner]: 依据 source-map.md/dependency-map.md "
-                     "派发 coverage-map.md 构建任务（派发单: %%(ref)s）",
+                     "派发 coverage-map.md 构建任务（派发单: %(ref)s）",
     )
 
 

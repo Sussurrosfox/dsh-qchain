@@ -134,10 +134,14 @@ def node_phase0_breakpoint(state: ShrinkCoursewareState) -> Dict[str, Any]:
             state.get("user_spec") or {}, config_path=config_path)
         payload = {
             "type": "PHASE0_SPEC",
-            "description": "请确认学案主标题、交付模式(self_study 默认无时长上限/teaching 教学模式保留课时上限)、输出格式(pdf/html/both)、内容策略(faithful 忠实转换默认 / authoring 显式扩写)、工作集(full 全量 / focused 只做目标小节 / edit 只重生成已存在小节，focused 与 edit 需给 target_sections 或 target_qids)与原材料清单(source_files / excluded_sources，排除项也将登记)。执行策略(execution_profile：legacy 旧图默认 / faithful_fast 轻量图)与内容策略无关，确认后与内容契约一并冻结。",
+            "description": "请确认学案主标题、交付模式(self_study 默认无时长上限/teaching 教学模式保留课时上限)、输出格式(pdf/html/both)、内容策略(faithful 忠实转换默认 / authoring 显式扩写)、工作集(full 全量 / focused 只做目标小节 / edit 只重生成已存在小节，focused 与 edit 需给 target_sections 或 target_qids)与原材料清单(source_files / excluded_sources，排除项也将登记；缺省登记输入文件并自动展开其 \\input/\\include 引用，见 source_preview)。执行策略(execution_profile：legacy 旧图默认 / faithful_fast 轻量图)与内容策略无关，确认后与内容契约一并冻结。",
             "defaults": DEFAULT_SPEC,
             "current_spec": state.get("user_spec") or {},
             "execution": execution_view,
+            # F2 覆盖缺口根因修复的透明化：缺省清单会把 \input 引用闭包一并
+            # 登记——真人确认前先看到预演结果，而不是冻结后才发现/漏掉。
+            "source_preview": contracts.preview_default_sources(
+                project_root, state.get("input_path")),
             "token_file": TOKEN_REL_PATH.replace(os.sep, "/"),
             "token_digest": token_digest,
             "instructions": (
@@ -282,6 +286,19 @@ def node_phase0_breakpoint(state: ShrinkCoursewareState) -> Dict[str, Any]:
     # 不静默放行到下游 Agent。
     if not spec.get("source_files") and state.get("input_path"):
         spec["source_files"] = state.get("input_path")
+    # F2 覆盖缺口根因修复：TeX 主文件常以 \input{sections/...} 装配真实内容
+    # 文件。契约若只冻结主文件，source-inventory 只有骨架级单元，T1 治理
+    # 地图只能把全部正文判为"无 source_id 支撑、不得写入"，返修写作者再依
+    # 地图把正文裁空——整条 run 在与自家地图打仗。冻结前展开引用闭包并入
+    # 清单（展开动作与每条跳过都进 history 留痕，绝不静默）。
+    expanded_sources, expand_notes = contracts.expand_input_refs(
+        project_root, spec.get("source_files"))
+    if expand_notes:
+        history.append("Phase 0: \\input 引用展开 — " + "；".join(expand_notes))
+    if expanded_sources:
+        # 配置层保持"逗号分隔字符串"惯例（与 DEFAULT_SPEC 的声明一致；
+        # build_source_manifest/_split_list 接受 list 或分隔串，两不误）。
+        spec["source_files"] = ",".join(expanded_sources)
     try:
         manifest = contracts.build_source_manifest(
             project_root=project_root,

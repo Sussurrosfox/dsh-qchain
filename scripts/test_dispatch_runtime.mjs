@@ -402,6 +402,64 @@ test('作者拿到完整 TeX 速查段（不再固定截 2500 字符）', () => 
   assert.ok(prompt.includes(section.trimEnd()));
 });
 
+// ---------------------------------------------------------------- 返修提示词：桥批准 + 治理地图（B/E 修复）
+// 生产实证（3.1.1 run）：返修单不含 approvals.json 桥批准（写作者只能自造
+// 编号或裁正文）、不含三张治理地图（repair#1 越权扩写、repair#2 裁空 sec1）。
+// 修复后返修与首轮写作同权看到：本 scope 生效的真人批准 + 治理行。
+test('返修提示词内嵌真人桥批准与治理地图（B/E 修复）', () => {
+  const { root, selfDir } = mkProject('repair-ctx');
+  try {
+    w(path.join(selfDir, 'sec1.tex'), 'CURRENT_SEC1_BODY');
+    w(path.join(selfDir, 'coverage-map.md'),
+      '## 覆盖表\n| 原文节点 | 学案位置 |\n|---|---|\n| SRC-008 | sec1 |\n');
+    w(path.join(selfDir, 'source-map.md'),
+      'SRC-008 -> sec1 -> PRESERVE -> PRESERVED -> 线性空间定义\n');
+    w(path.join(selfDir, 'dependency-map.md'), 'sec1 依赖：无节内前置\n');
+    w(path.join(selfDir, '.pd', 'approvals.json'), JSON.stringify({
+      schema_version: 1,
+      approvals: [
+        { id: 'BR-sec1-01', kind: 'bridge', scope: 'sec1', qid: '', status: 'active',
+          reason: '批准 sec1 数学正文按桥保留', approved_by: '用户' },
+        { id: 'BR-sec2-01', kind: 'bridge', scope: 'sec2', qid: '', status: 'active',
+          reason: '其他节的批准', approved_by: '用户' },
+        { id: 'BR-sec0-01', kind: 'bridge', scope: 'sec0', qid: '', status: 'revoked',
+          reason: '已撤销的批准', approved_by: '用户' },
+      ],
+    }, null, 2));
+    const { prompt, meta } = RT.buildDispatchPrompt({
+      dispatch_id: 'rep1', stage: 'REPAIR', role: 'sec1 返修专员', prompt_file: 'subagent_prompt.md',
+      artifacts: ['sec1.tex'], instruction: '【定点返修】修复 PREREQUISITE_GAP', scope: 'sec1',
+      context: { repair_reason: '教学语义与自足性门禁未通过: REJECT', target_section: 'sec1' },
+    }, { selfDir, engineRoot: ROOT });
+    // B：本 scope 生效的桥批准可见（id + reason + 锚点用法），他 scope/已撤销不可见
+    assert.ok(prompt.includes('BR-sec1-01'), '返修可见本 scope 桥批准编号');
+    assert.ok(prompt.includes('批准 sec1 数学正文按桥保留'), '批准理由可见');
+    assert.ok(prompt.includes('% bridge:'), '给出锚点用法');
+    assert.ok(prompt.includes('严禁自造新 BR/EXT 编号'), '给出防自造编号红线');
+    assert.ok(!prompt.includes('BR-sec2-01'), '他 scope 批准不内嵌');
+    assert.ok(!prompt.includes('BR-sec0-01'), '已撤销批准不内嵌');
+    // E：返修可见三张治理地图（本 scope 行），不再整段跳过
+    assert.ok(prompt.includes('SRC-008 -> sec1'), 'source-map 行内嵌');
+    assert.ok(prompt.includes('sec1 依赖'), 'dependency-map 行内嵌');
+    assert.ok(prompt.includes('| SRC-008 | sec1 |'), 'coverage-map 行内嵌');
+    // 返修基础材料仍在：现有产物全文
+    assert.ok(prompt.includes('CURRENT_SEC1_BODY'));
+    assert.ok(meta.layers.repair > 0);
+  } finally { rmrf(root); }
+});
+
+test('返修无 approvals.json / 无地图时不报错（向后兼容）', () => {
+  const { selfDir } = mkProject('repair-bare');
+  w(path.join(selfDir, 'sec1.tex'), 'BODY_ONLY');
+  const { prompt } = RT.buildDispatchPrompt({
+    dispatch_id: 'rep2', stage: 'REPAIR', role: 'sec1 返修专员', prompt_file: 'subagent_prompt.md',
+    artifacts: ['sec1.tex'], instruction: 'x', scope: 'sec1',
+    context: { repair_reason: '缺失前置微知识卡' },
+  }, { selfDir, engineRoot: ROOT });
+  assert.ok(prompt.includes('BODY_ONLY'));
+  assert.ok(!prompt.includes('真人已批准的桥登记'), '无台账时不渲染批准块');
+});
+
 // ---------------------------------------------------------------- 无副作用 / 无跨项目写入
 test('parseSubagentFiles 无任何磁盘副作用；FILE 块与 JSON 两种格式均可解析', () => {
   const guard = installWriteGuard(os.tmpdir() + path.sep + 'qchain-t08-parse-never');

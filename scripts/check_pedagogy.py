@@ -7,7 +7,10 @@ check_pedagogy.py — 题链教学语义、认知台阶与知识自足性门禁
 检查项:
   1. 强制知识框检查 (Hard Gate):
      - 每个切片必须至少包含 1 个 \begin{knowledgebox}[本节结论]（节末结论框）
-     - 每个切片必须至少包含 1 个 \begin{microknowledge}[核心定义与记号]（前置知识卡）
+     - 包含题目（\begin{probchain}）的切片必须至少包含 1 个
+       \begin{microknowledge}[核心定义与记号]（前置知识卡）；无题链的
+       开篇/定位切片豁免强制卡（与 subagent_prompt 开篇模板"叙述为主、
+       不强加完整题链"口径一致——强凑卡片只会诱导无来源支撑的自构内容）
   2. 防剧透检查 (Anti-spoiler Check):
      - 填空项 \fillin[答案] 的题干不得在填空前紧邻语境中直接泄漏目标答案
   3. 认知台阶检查 (Cognitive Stride Check):
@@ -178,6 +181,7 @@ def check_pedagogy_slice(name, text, problems, warnings, policy=None):
                   if not _in_teacher(m.start())]
     mk_matches = [m for m in RE_MICROKNOWLEDGE.finditer(text)
                   if not _in_teacher(m.start())]
+    has_probchain = text.find(r"\begin{probchain}") >= 0
 
     if not kb_matches:
         problems.append(
@@ -185,10 +189,22 @@ def check_pedagogy_slice(name, text, problems, warnings, policy=None):
             % name
         )
     if not mk_matches:
-        problems.append(
-            "%s: 缺失前置微知识卡（题目前必须提供所需的对象、运算与记号，至少包含一个 \\begin{microknowledge}...\\end{microknowledge} 实线框）"
-            % name
-        )
+        if has_probchain:
+            problems.append(
+                "%s: 缺失前置微知识卡（题目前必须提供所需的对象、运算与记号，至少包含一个 \\begin{microknowledge}...\\end{microknowledge} 实线框）"
+                % name
+            )
+        else:
+            # 开篇/定位切片豁免强制微知识卡：subagent_prompt 开篇模板明确
+            # "叙述为主、不强加完整题链"，旧门禁却对无题链切片照样强制补卡
+            # ——两份权威口径互相矛盾，写作者为凑卡只能自构无来源支撑的
+            # 数学内容（违反 F2 忠实契约）。豁免仅针对"无题链"切片：一旦
+            # 切片包含题目（probchain），前置卡必须照常提供。
+            warnings.append(
+                "%s: 无题链切片未提供前置微知识卡（开篇/定位切片豁免强制卡；"
+                "若本节加入任何题目（\\begin{probchain}），则必须先补前置知识卡）"
+                % name
+            )
 
     # 闭合性检查：确保每个学生可见的 \begin{knowledgebox} 与 \begin{microknowledge} 均有闭合且在学生可见区的 \end
     def _check_env_closure(env_name, begin_re, end_re):

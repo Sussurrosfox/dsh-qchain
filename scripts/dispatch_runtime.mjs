@@ -597,7 +597,11 @@ export function buildDispatchPrompt(request, envIn) {
   const mapKeys = role === 'planning' ? [] : [...scopes, String(ctxObj.section_id || '')].filter(Boolean);
   const mapMeta = {};
   const mapBlocks = [];
-  if (!isRepair) {
+  // E 修复：返修提示词此前完全跳过三张地图——返修写作者拿不到治理边界
+  // （coverage 行"不得先行写入"），只看见门禁报错，只能按"补缺"直觉越权
+  // 扩写或依地图裁正文（生产实证：repair#1 越权扩写、repair#2 裁空 sec1）。
+  // 返修与首轮写作同权看到本 scope 的治理行（selectMapRows 已按 scope 过滤）。
+  {
     for (const [file, title] of [
       ['source-map.md', '章节映射骨架 source-map.md'],
       ['dependency-map.md', '依赖拓扑 dependency-map.md'],
@@ -702,6 +706,35 @@ export function buildDispatchPrompt(request, envIn) {
         } catch (_) { /* 损坏的验收 JSON 不阻断 */ }
       }
     }
+    // B 修复：返修必须内嵌真人已批准的桥/扩写登记（.pd/approvals.json）。
+    // 宿主子 Agent 为一次性单轮作答（工具调用不回灌），台账不内嵌就永远
+    // 不知道已有哪些可用 BR 编号——语义修法文案"或改以 BRIDGE 请求提交
+    // 真人批准"对它形同虚设，只能自造新编号（下一轮 FIDELITY_BRIDGE_
+    // UNAPPROVED 白烧返修额度）或按"移除"路径把正文裁空。
+    let approvalHint = '';
+    const apprText = readIfFile(fs, path.join(selfDir, '.pd', 'approvals.json'));
+    if (apprText) {
+      try {
+        const appr = JSON.parse(apprText);
+        const entries = (appr && Array.isArray(appr.approvals)) ? appr.approvals
+          : (Array.isArray(appr) ? appr : []);
+        const active = entries.filter((a) => a && typeof a === 'object'
+          && String(a.status || 'active').toLowerCase() === 'active'
+          && scopes.some((sc) => String(a.scope || '') === String(sc)));
+        if (active.length) {
+          const lines = active.map((a) => {
+            const kind = String(a.kind || 'bridge').toLowerCase();
+            return `- ${a.id}（kind=${kind}${a.qid ? `，qid=${a.qid}` : ''}）: ${String(a.reason || '').trim()}`;
+          });
+          approvalHint = [
+            '### 真人已批准的桥登记（本 scope 生效中，可直接使用）',
+            ...lines,
+            '- 修复 PREREQUISITE_GAP/来源支撑类问题时：优先保留该内容，并在其所在块的注释行加挂锚点 % bridge: <上述 BR 编号>（多个块可共用同一编号，锚点必须是台账里已有的编号）；',
+            '- 严禁自造新 BR/EXT 编号（未登记编号会被 F3 忠实门禁拒收），严禁把已批准保留的内容整块删除或裁空。',
+          ].join('\n');
+        }
+      } catch (_) { /* 损坏的 approvals.json 不阻断返修 */ }
+    }
     const existing = artifacts.map((a) => {
       const abs = safeJoinSelf(selfDir, a, e);
       const t = abs ? readIfFile(fs, abs) : '';
@@ -728,6 +761,7 @@ export function buildDispatchPrompt(request, envIn) {
       '## 【返修专项指令与门禁报错详情】',
       `- 返修原因: ${reason}`,
       issueList.length > 0 ? `- 门禁具体命中问题:\n  ${issueList.join('\n  ')}` : '',
+      approvalHint,
       assetHint,
       '- 语法避坑指南（必读，违反即编译失败）:\n'
       + '  * \\fillin[参考答案]{预留宽度}[选项1/选项2/选项3] 必须严格有3组定界符；若参考答案或选项内部包含中括号（如闭区间记号 [a, b]），必须用花括号包裹以防 LaTeX 宏提早闭合：如 \\fillin[{[a, b]}]{25mm}[{[a, b]}/{[c, d]}/{[e, f]}] 或改写为不等式形式。\n'
