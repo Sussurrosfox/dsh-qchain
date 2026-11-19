@@ -135,8 +135,10 @@ $$\text{calls} = 1 + K + R$$
    - 检查切片内部严禁重置计数器或版本开关宏。
 
 2. **课堂对话层防泄露门禁 (`check_dialogue`)**
+   - 对话层是**可选特性，默认关闭**（`config.yaml` 的 `dialogue_enabled` 默认 `false`，缺键亦视为关闭）；需要时显式改为 `true` 或小节列表（如 `sec0,sec1`），改完重跑 `python scripts/gen_config.py --project <项目目录>`；
    - 验证启用对话层的节是否包含合法的 `sectiondialogue` 与 `exampledialogue`；
-   - 验证对话中是否存在答案泄露（实质提示必须包裹在 `\dlgteacher{...}` 中）。
+   - 验证对话中是否存在答案泄露（实质提示必须包裹在 `\dlgteacher{...}` 中）；
+   - 关闭状态下若切片仍出现对话块，门禁判「配置矛盾」失败（不会静默放行）。
 
 3. **选择题选项随机打乱门禁 (`shuffle_options`)**
    - 在所有题目制成并装配 `main.tex` 之后执行（流水线 `t2_shuffle_options` 节点），

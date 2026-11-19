@@ -106,6 +106,7 @@ node --test scripts/test_dispatch_runtime.mjs scripts/test_path_safety.mjs scrip
 - **`content_policy`（内容取向）**：`faithful`（原样忠实）/ `authoring`（自由创作）；
 - **`execution_profile`（执行图）**：`legacy`（默认旧图 `legacy-v1`，逐节双审）/ `faithful_fast`（轻量图 `faithful-fast-v1`）；两者正交，`content_policy: faithful` 不会自动切换执行图；
 - **`agent_dispatch.profile`（并发调度档位）**：`interactive`(1) / `safe`(1) / `fast`(4) / `budget`(2)；
+- **`dialogue_enabled`（对话层开关）**：**可选特性，默认关闭（`false`，缺键亦视为关闭）**；需要课堂对话体时显式改为 `true` 或小节列表（如 `sec0,sec1`）并重跑 `gen_config.py`——关闭时完全沿用旧流程，出现对话块由 `check_dialogue.py` 判配置矛盾；
 - **缺省与兼容保证**：`execution_profile` 缺省即为 `legacy`。旧会话及无元数据旧检查点严格按 `legacy-v1` 恢复推进，严禁静默换图；已冻结 `faithful_fast` 的检查点不可由旧版本（≤3.2.0）接管。
 
 ### 2. 1+K+R 派发预算模型与实测值

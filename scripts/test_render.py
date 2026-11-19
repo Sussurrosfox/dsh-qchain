@@ -67,7 +67,9 @@ def make_project(d, sec=SEC1, title="测试学案"):
         shutil.copy(os.path.join(TEMPLATES, f), os.path.join(d, f))
     with open(os.path.join(d, "config.yaml"), encoding="utf-8") as f:
         cfg = f.read()
-    cfg = cfg.replace("dialogue_enabled: true", "dialogue_enabled: false")
+    # 对话层是可选特性且模板默认关闭；这里显式钉住 false（渲染层不依赖开关，
+    # 但固定取值可避免模板默认值变化影响本用例）。
+    cfg = re.sub(r"(?m)^dialogue_enabled:.*$", "dialogue_enabled: false", cfg)
     cfg = cfg.replace("main_title: 学案", 'main_title: "%s"' % title)
     with open(os.path.join(d, "config.yaml"), "w", encoding="utf-8") as f:
         f.write(cfg)

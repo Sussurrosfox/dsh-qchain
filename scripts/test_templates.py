@@ -30,6 +30,27 @@ SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 TEMPLATES = os.path.join(SCRIPTS, "..", "templates")
 PY = sys.executable
 
+_DIALOGUE_LINE_RE = re.compile(r"(?m)^dialogue_enabled:.*$")
+
+
+def set_dialogue_enabled(cfg_text, value):
+    """显式改写 config.yaml 的 dialogue_enabled（对话层模板默认 false）。
+
+    模板默认关闭后，需要启用对话层的用例必须自己写开关，不能依赖模板默认值；
+    缺键时补写一行，保证 gen_config.py 仍能生成对应宏。
+    """
+    line = "dialogue_enabled: %s" % value
+    if _DIALOGUE_LINE_RE.search(cfg_text):
+        return _DIALOGUE_LINE_RE.sub(line, cfg_text, count=1)
+    tail = "" if cfg_text.endswith("\n") else "\n"
+    return cfg_text + tail + line + "\n"
+
+
+def enable_dialogue(cfg_text):
+    """显式启用对话层（模板默认关闭，见 set_dialogue_enabled）。"""
+    return set_dialogue_enabled(cfg_text, "true")
+
+
 _failures = []
 _skips = []
 
@@ -161,6 +182,10 @@ def t_dialogue_checks():
             with open(os.path.join(d, "coverage-map.md"), "w",
                       encoding="utf-8") as f:
                 f.write(cov)
+        # 对话层是可选特性且默认关闭：本用例默认显式启用，
+        # 再由各断言自己改写开关验证 false / 列表范围。
+        if cfg_patch is None:
+            cfg_patch = enable_dialogue
         if cfg_patch:
             p = os.path.join(d, "config.yaml")
             with open(p, encoding="utf-8") as f:
@@ -192,14 +217,12 @@ def t_dialogue_checks():
     ok.append(r.returncode == 1 and "不是本切片题目 qid" in r.stdout)
     # 旧工程：dialogue_enabled: false 且无对话块 → 完全沿用旧流程
     d = proj(SEC_OK, cov=None,
-             cfg_patch=lambda c: c.replace("dialogue_enabled: true",
-                                           "dialogue_enabled: false"))
+             cfg_patch=lambda c: set_dialogue_enabled(c, "false"))
     r = run("check_dialogue.py", d)
     ok.append(r.returncode == 0 and "未使用对话层" in r.stdout)
     # 列表形式：sec1 不在启用列表却含对话块 → 失败
     d = proj(SEC_DLG,
-             cfg_patch=lambda c: c.replace("dialogue_enabled: true",
-                                           "dialogue_enabled: sec2"))
+             cfg_patch=lambda c: set_dialogue_enabled(c, "sec2"))
     r = run("check_dialogue.py", d)
     ok.append(r.returncode == 1 and "启用范围" in r.stdout)
     # 缺 coverage-map.md → 失败
@@ -765,8 +788,7 @@ def t_real_build_dialogue():
         with open(p, encoding="utf-8") as f:
             c = f.read()
         with open(p, "w", encoding="utf-8") as f:
-            f.write(c.replace("dialogue_enabled: true",
-                              "dialogue_enabled: sec1"))
+            f.write(set_dialogue_enabled(c, "sec1"))
         r = run("gen_config.py", "--project", d)
         assert r.returncode == 0, r.stdout + r.stderr
         # 流水线纪律：构建前先执行选择题选项随机打乱（t2_shuffle_options 节点）

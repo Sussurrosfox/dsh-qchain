@@ -1,6 +1,8 @@
 """human_nodes.py — Phase 0 Human confirmation node with LangGraph native interrupt.
-Collects and freezes title, delivery profile (default self_study), lesson budget,
-and dialogue toggles.
+Collects and freezes title, delivery profile (default self_study), lesson budget.
+
+对话层（dialogue_enabled）**不是 Phase 0 的必答项**：它是可选特性且默认关闭，
+由用户在 config.yaml 中自行 opt-in（见 references/tex-interface.md 配置字段表）。
 
 安全模型（v3.1 加固）：
 - 无论 user_spec 是否已带 main_title，只要 state["phase0_confirmed"] 不为 True，
