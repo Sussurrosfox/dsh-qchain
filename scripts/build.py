@@ -48,6 +48,12 @@ RE_SUMMARY = re.compile(
     r"\[problem-driven\] SUMMARY solution=(\d+),\s*"
     r"teacherNote=(\d+),\s*fillin=(\d+)")
 RE_STRIPPED = re.compile(r"\[problem-driven\] 学生版已剥离")
+# xelatex 报错定位：「! 一句话错误摘要」+ 随后的「l.<行号> <该行源码>」。
+# 后者是 TeX 自己吐出的位置信息，必须用上：只报「PDF 编译失败」时返修专员
+# 拿不到行号，只能在几百行里逐行猜，实测连续两轮都修不动同一处漏写 $。
+RE_TEX_ERROR = re.compile(r"^!\s*(.+)$", re.M)
+RE_TEX_ERROR_AT = re.compile(r"^l\.(\d+)\s?(.*)$", re.M)
+DIAG_SNIPPET_CHARS = 160
 
 # --- HTML 防泄露与结构正则 ---
 FORBID_MARKERS = ("【解】", "【证明】", "【答】", "参考解答", "参考答案",
@@ -118,6 +124,90 @@ def collect_issue(report, target, kind, msg, code=None):
         elif str(target).endswith(".tex"):
             item["artifact"] = target
     report["issues"].append(item)
+
+
+def _normalize_snippet(text):
+    """把源码片段压成可比对的骨架（去空白与断行差异）。"""
+    return re.sub(r"\s+", "", text or "")
+
+
+def _snippet_needles(snippet):
+    """从 TeX 回显的源码片段里取几个比对针。
+
+    TeX 打印错误行时会截断（前缀以「...」示意），因此既试去头后的前缀，
+    也试尾段——只取一个固定窗口时，一旦截断点落在窗口内就永远配不上。
+    """
+    text = (snippet or "").strip()
+    if text.startswith("..."):
+        text = text[3:].lstrip()
+    flat = _normalize_snippet(text)
+    if not flat:
+        return []
+    needles = []
+    for cand in (flat[:24], flat[-24:], flat[:16], flat[-16:]):
+        if len(cand) >= 8 and cand not in needles:
+            needles.append(cand)
+    return needles
+
+
+def locate_tex_failure(stdout, workdir):
+    """把 xelatex 的报错定位到「切片文件:行号」。
+
+    TeX 报告的是「当前正在读的文件」里的行号，而我们在编译的是装配件
+    main.tex（各切片由 \\input 并入）。因此这里按「l.<行号> 后面的源码片段」
+    反查切片：谁含有这段源码就归谁。查不到时退化为装配件行号，绝不编造。
+    """
+    if not stdout:
+        return None
+    m_err = RE_TEX_ERROR.search(stdout)
+    if not m_err:
+        return None
+    headline = m_err.group(1).strip()
+    m_at = RE_TEX_ERROR_AT.search(stdout, m_err.end())
+    if not m_at:
+        return {"headline": headline, "artifact": "", "line": 0, "snippet": ""}
+    line_no = int(m_at.group(1))
+    snippet = (m_at.group(2) or "").strip()
+    needles = _snippet_needles(snippet)
+    artifact, file_line = "", line_no
+    if needles and workdir and os.path.isdir(workdir):
+        for name in sorted(os.listdir(workdir)):
+            if not (name.startswith("sec") and name.endswith(".tex")):
+                continue
+            try:
+                with open(os.path.join(workdir, name),
+                          encoding="utf-8", errors="replace") as f:
+                    for i, raw in enumerate(f, 1):
+                        flat = _normalize_snippet(raw)
+                        if any(n in flat for n in needles):
+                            artifact, file_line = name, i
+                            break
+            except OSError:
+                continue
+            if artifact:
+                break
+    return {"headline": headline, "artifact": artifact,
+            "line": file_line, "snippet": snippet}
+
+
+def describe_tex_failure(stdout, workdir, target="student"):
+    """编译失败的可定位描述：错误摘要 + 归属切片行号 + 该行源码。
+
+    失败描述本身也是证据：定位不到时至少保留原始错误摘要与装配件行号，
+    不让「PDF 编译失败」这种无信息消息流进返修单。
+    """
+    located = locate_tex_failure(stdout, workdir)
+    if not located:
+        return "PDF 编译失败"
+    parts = ["PDF 编译失败：%s" % located["headline"]]
+    if located["artifact"]:
+        parts.append("定位 %s:%d" % (located["artifact"], located["line"]))
+    else:
+        parts.append("定位 %s.tex:%d（未能归属到具体切片）"
+                     % (target, located["line"]))
+    if located["snippet"]:
+        parts.append("该行源码：%s" % located["snippet"][:DIAG_SNIPPET_CHARS])
+    return "；".join(parts)
 
 
 def check_env(format_choice="both"):
@@ -254,12 +344,14 @@ def compile_pdf_target(workdir, target, args, report=None):
     good = False
     passes = 0
     t0 = time.time()
+    failure_out = ""
     for attempt in range(max_retry + 1):
         r, timed_out = run_xelatex(cmd, workdir, timeout)
         passes += 1
         if r.returncode != 0:
             if timed_out:
                 continue
+            failure_out = r.stdout
             print("[%s] 第 %d 次编译第一遍失败：" % (target, attempt + 1))
             for line in r.stdout.splitlines():
                 if line.startswith("!"):
@@ -274,6 +366,7 @@ def compile_pdf_target(workdir, target, args, report=None):
             break
         if timed_out2:
             continue
+        failure_out = r2.stdout
         print("[%s] 第 %d 次编译第二遍失败：" % (target, attempt + 1))
         for line in r2.stdout.splitlines():
             if line.startswith("!"):
@@ -283,8 +376,12 @@ def compile_pdf_target(workdir, target, args, report=None):
 
     print("[%s] PDF 编译%s（%d 遍）" % (target, "成功" if good else "失败", passes))
     if not good:
+        # 失败消息必须自带定位（切片 + 行号 + 该行源码）：返修专员据此定点改，
+        # 否则只能在整节里猜，实测连续两轮都改不动同一处漏写 $。
+        detail = describe_tex_failure(failure_out, workdir, target)
+        print("[%s] [错误] %s" % (target, detail))
         if report is not None:
-            collect_issue(report, target, "error", "PDF 编译失败")
+            collect_issue(report, target, "error", detail)
         return False, None
 
     stale = []

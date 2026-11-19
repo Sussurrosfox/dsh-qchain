@@ -123,6 +123,8 @@ CODE_ROUTES: Dict[str, Route] = {
     "LATEX_SUMMARY_MISSING": Route("latex_engine", "environment", ENV_TARGET),
     # --- 编号结构（check_numbering）：全部落在 sec*.tex 内，除装配问题 ---
     "NUMBERING_FILLIN_OPTIONS": Route("numbering_fillin", "agent", SECTION),
+    # 行内公式 $ 不配对：确定性能算出来，直接点名行号，派作者定点补
+    "NUMBERING_MATH_DELIM": Route("numbering_math", "agent", SECTION),
     "NUMBERING_ENV_UNBALANCED": Route("numbering_env", "agent", SECTION),
     "NUMBERING_TEACHER_ENV_COUNT": Route("numbering_teacher", "agent", SECTION),
     "NUMBERING_HINT_VISIBLE": Route("numbering_hint", "agent", SECTION),
@@ -284,6 +286,7 @@ MESSAGE_CODE_ROUTES = (
                 re.I), "LATEX_SYNTAX_ERROR"),
     # ---- check_numbering ----
     (re.compile(r"\\fillin.*(选项|参考答案|空项)", re.I), "NUMBERING_FILLIN_OPTIONS"),
+    (re.compile(r"\\\$ 定界符不配对", re.I), "NUMBERING_MATH_DELIM"),
     (re.compile(r"\\item 出现在列表环境之外|没有配对的 \\begin|交叉闭合|未闭合"
                 r"|环境内没有任何 \\item", re.I), "NUMBERING_ENV_UNBALANCED"),
     (re.compile(r"恰好含一个 .* 环境", re.I), "NUMBERING_TEACHER_ENV_COUNT"),
@@ -357,6 +360,9 @@ _PLAN_MSG_RE = re.compile(r"classroom-plan\.md|课堂计划|教师讲解方案")
 _SEC_FILE_RE = re.compile(r"\b(sec[0-9A-Za-z]+)\.tex\b")
 _SEC_ID_RE = re.compile(r"^(sec[0-9A-Za-z]+)(?:[-_.#].*)?$")
 _SEC_WORD_RE = re.compile(r"\b(sec[0-9A-Za-z_-]*[0-9A-Za-z])\b")
+# 节名头部（截断卡片号/题号后缀）：与 build_nodes._SEC_NAME_HEAD 同口径，
+# sec2-03 → sec2、sec_3 保留；sec_template 永远不是修复目标。
+_SEC_NAME_HEAD_RE = re.compile(r"^(sec[0-9A-Za-z_]+)")
 
 
 # ---------------------------------------------------------------------------
@@ -386,8 +392,17 @@ def locate_section(issue: Dict[str, Any]) -> Optional[str]:
         if m:
             return m.group(1)
     msg = str(issue.get("message") or "")
-    m = _SEC_FILE_RE.search(msg) or _SEC_WORD_RE.search(msg)
-    return m.group(1) if m else None
+    m = _SEC_FILE_RE.search(msg)
+    if m:
+        return m.group(1)
+    m = _SEC_WORD_RE.search(msg)
+    if m:
+        # 消息里常是"卡片 sec6-07 / qid=sec6-q1"带后缀形态：截回节名本身，
+        # 否则 repair_target 会指向不存在的 sec6-07.tex（幽灵切片）。
+        head = _SEC_NAME_HEAD_RE.match(m.group(1))
+        if head and head.group(1) != "sec_template":
+            return head.group(1)
+    return None
 
 
 def _lookup_route(code: str, category: str, gate: str, message: str,

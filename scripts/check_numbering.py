@@ -404,6 +404,33 @@ def check_fillin_display_crowding(name, text, problems):
             % (name, lineno, len(fills), opt_chars))
 
 
+RE_INLINE_MATH_DOLLAR = re.compile(r"(?<!\\)\$")
+
+
+def check_math_delims_balanced(name, text, problems):
+    r"""行内公式 $ 配对检测：整文件 $ 个数为奇数时指出可疑行。
+
+    只报「整文件确实不配对」这一种情况，因此零误报：跨行书写但在全文件
+    层面成对的数学段不会被误判。之所以必须有这条：xelatex 对多打或少打
+    一个 $ 只回「Missing $ inserted.」，既不指行也不指因，返修专员在整节里
+    反复找不到（3.1.1 的 sec3 L131 连修两轮未中）。这里把行号直接点名。
+    """
+    dollars = RE_INLINE_MATH_DOLLAR.findall(text)
+    if len(dollars) % 2 == 0:
+        return
+    odd_lines = []
+    for idx, line in enumerate(text.split("\n"), 1):
+        if len(RE_INLINE_MATH_DOLLAR.findall(line)) % 2 == 1:
+            odd_lines.append(idx)
+    hint = "、".join(str(x) for x in odd_lines[:6])
+    if len(odd_lines) > 6:
+        hint += " 等"
+    problems.append(
+        "%s: 行内公式 $ 定界符不配对（全文件未转义 $ 共 %d 个，为奇数），"
+        "可疑行为第 %s 行；请补写或删去多余的 $（常见于 \\item 行内公式末尾"
+        "多打一个 $）" % (name, len(dollars), hint))
+
+
 def check_file(workdir, name, problems, warnings, qid_seen):
     """栈式校验单个切片文件；返回 (含probchain, series数, resume数, enum数)。"""
     path = os.path.join(workdir, name)
@@ -572,6 +599,7 @@ def check_file(workdir, name, problems, warnings, qid_seen):
                         % (name, frame[0], frame[1]))
     check_fillin_options(name, text, problems)
     check_fillin_display_crowding(name, text, problems)
+    check_math_delims_balanced(name, text, problems)
     teacher_spans = [(m.start(), m.end())
                      for m in re.finditer(r"\\begin\{(solution|teacherNote)\}.*?\\end\{\1\}", text, re.S)]
     has_knowledgebox = any(not any(a <= m.start() < b for a, b in teacher_spans)
