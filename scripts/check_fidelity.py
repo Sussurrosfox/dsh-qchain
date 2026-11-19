@@ -121,6 +121,13 @@ STATUSES = ("PRESERVED", "EXPLAINED", "BRIDGED",
 #: 需要批准台账支撑的动作
 APPROVAL_KINDS = {"BRIDGE": "bridge", "EXTEND": "extension"}
 
+#: source-map 里表示"无输出落点"的 scope 写法（小写比对）。审计员登记
+#: 无教学内容的机器件（导言区/帧标记/编码注释）时用它，配合 status
+#: EXCLUDED_BY_USER 表达"单元级排除"——manifest 的 excluded_sources 只到
+#: 文件粒度，表达不了这种单元级排除（见 check_fidelity_project 第 1 项）。
+NONE_SCOPES = frozenset({"", "none", "null", "nil", "n/a", "na", "-",
+                         "—", "–", "无", "∅", "(none)", "（无）"})
+
 
 # m4：本文件曾有私有 _sha256_file（与 evidence.sha256_file 逐字等价，
 # 唯一调用点 :928 前有 os.path.isfile 守卫，缺失路径不会到达）——统一走
@@ -742,10 +749,31 @@ def check_fidelity_project(workdir):
     for r in rows:
         rows_by_source.setdefault(r["source_id"], []).append(r)
 
+    # 单元级「无输出落点」排除：manifest 的 excluded_sources 只到**文件**粒度
+    # （contracts.build_source_manifest 的 include=false），而 .tex 源材料里
+    # 必然夹着零教学内容的机器件——导言区、frame 开闭标记、编码声明注释等。
+    # 这类单元无法在文件级排除（整文件排除会连标题/正文一起丢掉），审计员只能
+    # 在 source-map 里登记 `SRC-xxx -> none -> PRESERVE -> EXCLUDED_BY_USER`。
+    # 骨架门禁必须认这一形态，否则任何 .tex 输入都会被这些机器件卡死。
+    # 收紧条件（防越权豁免）：scope 必须为空/显式空值，status 必须
+    # EXCLUDED_BY_USER，且必须写明理由；只排除而**不改口径**——被这样排除的
+    # 单元若仍被正文 `% source:` 锚点引用，照样按 FIDELITY_EXCLUDED_REFERENCED
+    # 报错（见第 2/6 项）。
+    map_excluded_ids = set()
+    for r in rows:
+        if r.get("status") != "EXCLUDED_BY_USER":
+            continue
+        if str(r.get("scope") or "").strip().lower() not in NONE_SCOPES:
+            continue
+        if not str(r.get("reason") or "").strip():
+            continue
+        map_excluded_ids.add(str(r.get("source_id") or "").upper())
+
     # ---- 1. source coverage ----
     for unit in units:
         sid = unit.get("source_id")
-        excluded = unit.get("disposition") == "excluded"
+        excluded = (unit.get("disposition") == "excluded"
+                    or str(sid or "").upper() in map_excluded_ids)
         rs = rows_by_source.get(sid) or []
         if excluded:
             if not any(r["status"] == "EXCLUDED_BY_USER" for r in rs):
@@ -770,8 +798,11 @@ def check_fidelity_project(workdir):
 
     # ---- 2/6. output grounding + exclusion ----
     anchors_by_sec = parse_anchors(workdir)
+    # 排除集合 = inventory 文件级排除 ∪ source-map 单元级排除（见第 1 项）。
+    # 两者都是"被排除"，正文一律不得再引用，锚点口径保持统一。
     excluded_ids = {u.get("source_id") for u in units
                     if u.get("disposition") == "excluded"}
+    excluded_ids |= map_excluded_ids
     for sec, info in anchors_by_sec.items():
         anchors = info["anchors"]
         anchor_lines = {a[0] for a in anchors}
@@ -946,6 +977,8 @@ def check_fidelity_project(workdir):
             "sources": len(manifest.get("sources") or []),
             "units": len(units),
             "rows": len(rows),
+            # 单元级排除（source-map 里 scope 为空 + EXCLUDED_BY_USER 的登记）
+            "map_excluded": sorted(map_excluded_ids),
             "sections": len(anchors_by_sec),
             "content_policy": policy,
             "bridges": bridges,

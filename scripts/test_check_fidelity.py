@@ -520,6 +520,71 @@ class AssetConservationFixture(FidelityFixture):
         # 降级为整文件非 excluded：tikzcd 仍计入应保留 → 资产丢失 FAIL
         self.assertIn("FIDELITY_ASSET_LOST", _codes(res))
 
+    # ---- T21: 单元级排除（scope 为空 + EXCLUDED_BY_USER）→ 不再报覆盖缺口 ----
+    # 回归动机：manifest 的 excluded_sources 只到文件粒度，而 .tex 源材料的
+    # 导言区/frame 标记/编码注释等机器件无法整文件排除，审计员只能在
+    # source-map 里登记"无输出落点 + 用户排除"，门禁必须认这一形态。
+    def test_t21_unit_level_exclusion_satisfies_coverage(self):
+        _, _, inv_data = self._build_contracts()
+        preserve = [u["source_id"] for u in inv_data["units"]
+                    if u["disposition"] == "preserve"]
+        excluded = [u["source_id"] for u in inv_data["units"]
+                    if u["disposition"] == "excluded"]
+        rows = ["%s -> sec1 -> EXPLAIN -> EXPLAINED -> 改写讲解" % sid
+                for sid in preserve]
+        # 机器件：无输出落点 + 用户排除（本轮新增可识别形态）
+        rows += ["%s -> none -> PRESERVE -> EXCLUDED_BY_USER -> "
+                 "导言区机器件，零教学内容" % sid for sid in excluded]
+        self._write("source-map.md", "\n".join(rows) + "\n")
+        self._write("sec1.tex", SEC1_OK)
+        res = cf.check_fidelity_project(self.self_dir)
+        self.assertNotIn("FIDELITY_SOURCE_NOT_COVERED", _codes(res),
+                         msg=str(res["errors"]))
+        self.assertEqual(res["checked"]["map_excluded"], sorted(excluded))
+
+    # ---- T22: 单元级排除仍受"不得被正文引用"约束 ----
+    def test_t22_unit_level_exclusion_still_blocks_reference(self):
+        _, _, inv_data = self._build_contracts()
+        preserve = [u["source_id"] for u in inv_data["units"]
+                    if u["disposition"] == "preserve"]
+        excluded = [u["source_id"] for u in inv_data["units"]
+                    if u["disposition"] == "excluded"]
+        rows = ["%s -> sec1 -> EXPLAIN -> EXPLAINED -> 改写讲解" % sid
+                for sid in preserve]
+        rows += ["%s -> none -> PRESERVE -> EXCLUDED_BY_USER -> 机器件"
+                 % sid for sid in excluded]
+        self._write("source-map.md", "\n".join(rows) + "\n")
+        # 正文把被排除的机器件当来源锚点 → 必须报 EXCLUDED_REFERENCED
+        self._write("sec1.tex", SEC1_OK.replace(
+            "% source: SRC-003",
+            "% source: SRC-003\n% source: " + excluded[0]))
+        res = cf.check_fidelity_project(self.self_dir)
+        self.assertIn("FIDELITY_EXCLUDED_REFERENCED", _codes(res),
+                      msg=str(res["errors"]))
+
+    # ---- T23: 有真实输出落点时不得借 EXCLUDED_BY_USER 豁免（防越权）----
+    def test_t23_excluded_status_needs_empty_scope(self):
+        _, _, inv_data = self._build_contracts()
+        preserve = [u["source_id"] for u in inv_data["units"]
+                    if u["disposition"] == "preserve"]
+        excluded = [u["source_id"] for u in inv_data["units"]
+                    if u["disposition"] == "excluded"]
+        # 前 n-1 个正常映射；最后一个 preserve 单元故意写成
+        # scope=sec1 + EXCLUDED_BY_USER（有落点却想靠状态跳过）
+        rows = ["%s -> sec1 -> EXPLAIN -> EXPLAINED -> 改写讲解" % sid
+                for sid in preserve[:-1]]
+        rows += ["%s -> - -> PRESERVE -> EXCLUDED_BY_USER -> 文件级排除"
+                 % sid for sid in excluded]
+        rows.append("%s -> sec1 -> PRESERVE -> EXCLUDED_BY_USER -> 想跳过"
+                    % preserve[-1])
+        self._write("source-map.md", "\n".join(rows) + "\n")
+        self._write("sec1.tex", SEC1_OK)
+        res = cf.check_fidelity_project(self.self_dir)
+        self.assertIn("FIDELITY_SOURCE_NOT_COVERED", _codes(res),
+                      msg=str(res["errors"]))
+        # 有真实落点的单元不得被计入单元级排除集合
+        self.assertNotIn(preserve[-1], res["checked"]["map_excluded"])
+
 
 if __name__ == "__main__":
     unittest.main()
