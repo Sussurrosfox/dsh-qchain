@@ -100,6 +100,30 @@ class TestA25InsideOptionGroup(unittest.TestCase):
         idx = flat.find("每个Wi都含0")
         self.assertFalse(cv.inside_option_group(flat, idx, "每个Wi都含0", self.groups))
 
+    def test_hit_with_nested_parens_inside_option_text(self):
+        r"""选项正文自身带小括号（`gcd(a,b)`）时不得因括号嵌套而漏判。"""
+        flat = ("特别地，gcd(a,b)每个Wi都含0）可表示为整数线性组合。"
+                "此处（某个Wi含0/gcd(a,b)W≠∅/每个Wi都含0）为选项组。")
+        idx = flat.rfind("每个Wi都含0")
+        self.assertTrue(cv.inside_option_group(flat, idx, "每个Wi都含0", self.groups))
+
+    def test_unterminated_group_still_recognised(self):
+        r"""分栏/换行切断导致外层闭括号丢失时，仍按斜杠分项认定选项区。"""
+        flat = "至此W是子空间。（对加法和数乘封闭/非空/3.先算两个具体向量组的表出（矩阵乘法尚未讲授"
+        idx = flat.find("对加法和数乘封闭")
+        self.assertTrue(cv.inside_option_group(flat, idx, "对加法和数乘封闭", self.groups))
+
+    def test_any_inside_option_group_scans_later_occurrence(self):
+        r"""同一答案在页面上多处出现时，任一处在选项区即认定设计可见。"""
+        flat = ("由子空间定义可知，对加法和数乘封闭意味着 αu+βv∈W。"
+                "再看（对加法和数乘封闭/非空/Wi⊂W）这一组选项。")
+        self.assertTrue(cv.any_inside_option_group(flat, "对加法和数乘封闭", self.groups))
+
+    def test_any_inside_option_group_keeps_c2_red_line(self):
+        r"""C2 红线：通篇没有选项区时，正文里的答案一律不豁免。"""
+        flat = "由子空间定义可知，对加法和数乘封闭意味着 αu+βv∈W，故结论成立。"
+        self.assertFalse(cv.any_inside_option_group(flat, "对加法和数乘封闭", self.groups))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

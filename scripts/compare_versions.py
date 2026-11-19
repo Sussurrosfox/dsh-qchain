@@ -297,31 +297,70 @@ def _group_hits(parts, items):
 RE_OPTION_GROUP = re.compile(r"[（(]([^（）()]{1,300})[）)]")
 
 
+def bracket_spans(text):
+    r"""所有成对圆/全角括号区间 [(start, end, inner)]，**支持嵌套**。
+
+    为什么必须支持嵌套：PDF 正文里选项组内是允许带括号的数学（实测
+    `…gcd(a,b) 每个Wi都含0）…`）。原先用 `[^（）()]{1,300}` 的正则与
+    「向左找最近开括号、遇闭括号即放弃」的扫描，都会被选项内容里的
+    `(a,b)` 这类小括号带偏 → 选项区既掩不掉也认不出，正确选项再次被判
+    疑似泄露（CMP-03c06c3d116d / CMP-c250671ef8ec 两例的真实形态）。
+    这里改用栈式配对：每个闭括号与最近的未闭合开括号配成区间，内层区间
+    也一并返回，调用方按「最小包含区间」或「合并覆盖」自行取用。
+    """
+    stack, spans = [], []
+    for i, ch in enumerate(text or ""):
+        if ch in "(（":
+            stack.append(i)
+        elif ch in ")）":
+            if stack:
+                start = stack.pop()
+                spans.append((start, i + 1, (text or "")[start + 1:i]))
+    return spans
+
+
+def _smallest_span_containing(spans, idx):
+    r"""包住 idx 的最小括号区间（最内层）；没有则返回 None。"""
+    best = None
+    for start, end, inner in spans:
+        if start < idx < end - 1:
+            if best is None or (end - start) < (best[1] - best[0]):
+                best = (start, end, inner)
+    return best
+
+
 def mask_option_groups(text, skeleton_sets):
     r"""把学生版成品文本里的**整个选项区**抹成空（按字形骨架容错匹配）。"""
     if not skeleton_sets:
         return text
     sets = [s for s in skeleton_sets if s]
     spans = []
-    for m in RE_OPTION_GROUP.finditer(text):
-        inner = m.group(1)
+    for start, end, inner in bracket_spans(text):
         parts = [_skeleton(p) for p in re.split(r"[/／]", inner)]
         if len(parts) < 2:
             continue
         group = frozenset(p for p in parts if p)
         if any(group == s for s in sets):
-            spans.append((m.start(), m.end()))
+            spans.append((start, end))
             continue
         # 容错：排版把后文并进了最后一个分项时，只要整组选项骨架都能在
         # 分项里找到（子串也算），仍认定是同一组选项区。
         for s in sets:
             if len(parts) >= len(s) and _group_hits(parts, s) == len(s):
-                spans.append((m.start(), m.end()))
+                spans.append((start, end))
                 break
     if not spans:
         return text
-    out, last = [], 0
+    # 合并重叠区间（外层区间覆盖内层），保证抹除不留缺口
+    spans.sort()
+    merged = []
     for a, b in spans:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    out, last = [], 0
+    for a, b in merged:
         if a < last:
             continue
         out.append(text[last:a])
@@ -357,35 +396,52 @@ def option_groups(raw_text):
     return out
 
 
+UNTERMINATED_GROUP_SCAN = 400
+
+
+def _option_region_parts(flat_text, idx):
+    r"""命中所在的「选项区候选分项列表」，先走配对区间，再走截断兜底。
+
+    第二档兜底的必要性：选项组在 PDF 里可能被分栏/换行切断，抽取文本中
+    外层闭括号丢失（实测 `（对加法和数乘封闭/非空/ 3.先算…（矩阵乘法…`
+    ——第三个选项与闭括号都在后文），此时按配对区间永远找不到。
+    兜底只做「从最近的左括号起、按 / 切分」，且判定端仍要求 ≥2 项与同一道
+    填空的选项骨架对上，因此不会把正文单蹦的答案洗白。
+    """
+    span = _smallest_span_containing(bracket_spans(flat_text), idx)
+    if span:
+        parts = [_skeleton(p) for p in re.split(r"[/／]", span[2])]
+        parts = [p for p in parts if p]
+        if len(parts) >= 2:
+            return parts
+    opener = -1
+    for k in range(idx - 1, max(-1, idx - UNTERMINATED_GROUP_SCAN), -1):
+        if flat_text[k] in "(（":
+            opener = k
+            break
+    if opener < 0:
+        return []
+    tail = flat_text[opener + 1:opener + 1 + UNTERMINATED_GROUP_SCAN]
+    close = [tail.find(c) for c in ")）" if tail.find(c) >= 0]
+    if close:
+        tail = tail[:min(close)]
+    parts = [_skeleton(p) for p in re.split(r"[/／]", tail)]
+    return [p for p in parts if p]
+
+
 def inside_option_group(flat_text, idx, hit_norm, groups):
-    r"""命中 idx 是否落在「同一道填空的选项组」括号内（结构证据，非字面串）。"""
+    r"""命中 idx 是否落在「同一道填空的选项组」括号内（结构证据，非字面串）。
+
+    括号配对按嵌套处理：选项正文里允许出现 `(a,b)` 这类小括号（实测
+    `…gcd(a,b) 每个Wi都含0）…`），旧的「遇闭括号即放弃」扫描会把这类
+    命中误判为正文泄露。这里取「包住命中的最内层括号区间」，再要求区间内
+    以斜杠分成 ≥2 项、且有 ≥2 项与同一道 \\fillin 的选项骨架对上（答案 +
+    至少一个干扰项）——C2 红线不放宽：括号里只有答案本身仍不算选项区。
+    """
     hit_skel = _skeleton(hit_norm)
     if not hit_skel or idx < 0 or idx >= len(flat_text):
         return False
-    # 1) 向左找最近的未闭合圆/全角括号
-    depth_start = -1
-    for k in range(idx - 1, max(-1, idx - 400), -1):
-        ch = flat_text[k]
-        if ch in ")）":
-            return False
-        if ch in "(（":
-            depth_start = k
-            break
-    if depth_start < 0:
-        return False
-    # 2) 向右找对应的闭合括号（同样不允许跨越别的闭合）
-    end = -1
-    for k in range(idx + 1, min(len(flat_text), idx + 400)):
-        ch = flat_text[k]
-        if ch in "(（":
-            return False
-        if ch in ")）":
-            end = k
-            break
-    if end < 0:
-        return False
-    parts = [_skeleton(p) for p in re.split(r"[/／]", flat_text[depth_start + 1:end])]
-    parts = [p for p in parts if p]
+    parts = _option_region_parts(flat_text, idx)
     if len(parts) < 2:
         return False
     for ans_skel, items in groups:
@@ -394,6 +450,27 @@ def inside_option_group(flat_text, idx, hit_norm, groups):
         if _group_hits(parts, items) >= 2:
             return True
     return False
+
+
+def any_inside_option_group(flat_text, hit_norm, groups):
+    r"""页面上**任一**出现位置落在选项组括号内即认定「设计可见」。
+
+    为什么必须遍历所有出现位置：泄露扫描用的是**掩蔽后**的页面文本，而掩蔽
+    本身已经把大部分选项组抹掉了，只剩个别「闭括号被分栏/换行切断」的残组
+    （实测 `（对加法和数乘封闭//（矩阵乘法…`）。若只取 `flat_text.find(norm)`
+    那一处，很可能取到正文里另一处同名命中 → 结构证据判定在错误位置失效，
+    假阳性又回来了。所以这里逐处尝试，命中任一即判可见。
+    """
+    if not hit_norm or not flat_text:
+        return False
+    start = 0
+    while True:
+        idx = flat_text.find(hit_norm, start)
+        if idx < 0:
+            return False
+        if inside_option_group(flat_text, idx, hit_norm, groups):
+            return True
+        start = idx + 1
 
 
 def prose_index(raw_text):
@@ -569,8 +646,11 @@ def compare_pdf_version(workdir, args, report, src_texts, raw_texts, forbid):
 
         # 先做整组结构掩蔽、再抹单项：顺序反了会先把干扰项抹掉，
         # 剩下的残组永远对不上整组骨架（3.1.1 学案假阳性的直接成因）。
-        pages = [re.sub(r"\s+", "", p) for p in stu_pages]
-        pages = [mask_option_groups(p, opt_sets) for p in pages]
+        # plain_pages 保留**掩蔽前**的页面文本：选项区结构证据必须在原始
+        # 文本上判定，否则掩蔽自己把证据抹掉（残组 `（答案//` → 只剩 1 项
+        # 对上 → 假阳性复活）。
+        plain_pages = [re.sub(r"\s+", "", p) for p in stu_pages]
+        pages = [mask_option_groups(p, opt_sets) for p in plain_pages]
         for seq in sorted(opt_seqs, key=len, reverse=True):
             pages = [p.replace(seq, "") for p in pages]
 
@@ -594,9 +674,9 @@ def compare_pdf_version(workdir, args, report, src_texts, raw_texts, forbid):
                 inherent = norm in (prose.get(fname) or "")
                 # A25：命中落在同一道填空的选项组括号内（结构证据）→ 选项本就
                 # 整组印在学生版，属设计可见，不是跨版本泄露。
-                in_options = inside_option_group(pages[pno - 1], 
-                                                 pages[pno - 1].find(norm),
-                                                 norm, opt_groups)
+                # 用 plain_pages（掩蔽前）且遍历全部出现位置，见函数文档。
+                in_options = any_inside_option_group(plain_pages[pno - 1],
+                                                     norm, opt_groups)
                 if inherent:
                     severity = "review" if args.strict_answers else "info"
                     kind = "pdf-fillin-inherent"
@@ -733,8 +813,8 @@ def compare_html_version(workdir, args, report, src_texts, raw_texts, forbid):
             opt_groups.extend(option_groups(raw_texts[fname]))
             prose[fname] = prose_index(raw_texts[fname])
 
-        pages = [re.sub(r"\s+", "", p) for p in scan_pages]
-        pages = [mask_option_groups(p, opt_sets) for p in pages]
+        plain_pages = [re.sub(r"\s+", "", p) for p in scan_pages]
+        pages = [mask_option_groups(p, opt_sets) for p in plain_pages]
         for seq in sorted(opt_seqs, key=len, reverse=True):
             pages = [p.replace(seq, "") for p in pages]
 
@@ -756,9 +836,8 @@ def compare_html_version(workdir, args, report, src_texts, raw_texts, forbid):
                 # A23：答案串在本节题面自身文本里（剔除答案位之后）→ 题干固有
                 # 措辞，双版都有，不算跨版本泄露；--strict-answers 仍升级。
                 inherent = norm in (prose.get(fname) or "")
-                in_options = inside_option_group(pages[pno - 1],
-                                                 pages[pno - 1].find(norm),
-                                                 norm, opt_groups)
+                in_options = any_inside_option_group(plain_pages[pno - 1],
+                                                     norm, opt_groups)
                 if inherent:
                     severity = "review" if args.strict_answers else "info"
                     kind = "html-fillin-inherent"
