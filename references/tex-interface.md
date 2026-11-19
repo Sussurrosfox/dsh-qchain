@@ -53,15 +53,15 @@ work_dir/
 | `columns` | 正整数（默认 2） | 学生版栏数（1 时不进入 multicols） |
 | `main_title` | 文本 | 学案主标题（须用户确认，不得杜撰） |
 | `teacher_head_left` | 文本 | 教师版页眉左侧文案 |
-| `dialogue_enabled` | `true`/`false`/`sec0,sec1` 列表 | 对话层启用范围；列表形式用于分节逐步改造 |
-| `dialogue_section_opening` | true/false | 是否要求 section 开头对话 |
-| `dialogue_example_opening` | true/false | 是否要求入口题引例对话 |
-| `dialogue_max_section_turns` | 正整数（默认 8） | sectiondialogue 台词句数上限 |
-| `dialogue_max_example_turns` | 正整数（默认 6） | exampledialogue 台词句数上限 |
-| `dialogue_student_reveal` | `prompt_only`（默认）/ `full` | 学生版是否隐藏 `\dlgteacher` 内容 |
-| `dialogue_require_coverage_hook` | true/false | 对话块是否必须在 coverage-map.md 登记承接 |
+| `dialogue_enabled` | `false`（**默认**）/ `true` / `sec0,sec1` 列表 | 对话层启用范围（可选特性，默认关闭；不写该键等价于 `false`）；列表形式用于分节逐步改造 |
+| `dialogue_section_opening` | true/false | 仅启用时生效：是否要求 section 开头对话 |
+| `dialogue_example_opening` | true/false | 仅启用时生效：是否要求入口题引例对话 |
+| `dialogue_max_section_turns` | 正整数（默认 8） | 仅启用时生效：sectiondialogue 台词句数上限 |
+| `dialogue_max_example_turns` | 正整数（默认 6） | 仅启用时生效：exampledialogue 台词句数上限 |
+| `dialogue_student_reveal` | `prompt_only`（默认）/ `full` | 仅启用时生效：学生版是否隐藏 `\dlgteacher` 内容 |
+| `dialogue_require_coverage_hook` | true/false | 仅启用时生效：对话块是否必须在 coverage-map.md 登记承接 |
 
-**标题与对话层配置（启动前置 UI 询问）**：每次启动该 skill 制作自学案前，须运行 `python scripts/prompt_dialog.py --project <项目目录>`（Windows 下亦可执行 `scripts/prompt_dialog.bat`）确认「自学案主标题 (main_title)」与「是否启用受控课堂对话体 (dialogue_enabled)」；用户已明确提供的标题和开关直接复用，不再次弹窗；配置成功应用后提示“配置已保存”，若已有 release 且输入已变则追加“发布待重建”（向导本身不触发发布）。严禁在未经用户确认前自行杜撰标题。
+**标题与对话层配置（启动时按需确认）**：制作自学案前须与用户确认「自学案主标题 (main_title)」——用户已明确提供的标题直接复用，严禁在未经用户确认前自行杜撰。**对话层是可选特性，默认关闭（`dialogue_enabled: false`）**：只有用户明确要求课堂对话体时，才把该键改成 `true`（或小节列表如 `sec0,sec1`），并重跑 `python scripts/gen_config.py --project <项目目录>` 重新生成 `config.tex`；用户未提出的情形一律保持关闭，不主动询问、不默认开启。配置应用后提示“配置已保存”，若已有 release 且输入已变则追加“发布待重建”（配置本身不触发发布）。
 
 **小节标题（`\section*`）**：统一以大写罗马数字加空格开头（`I `、`II `、`III `……），形如 `\section*{I 小节标题}`；编号按装配顺序连续递增（含开篇切片 sec0，若存在则从 `I` 起编），严禁使用中文数字（一、二、三）、顿号或其他编号样式。
 

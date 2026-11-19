@@ -541,7 +541,7 @@ def generate(tdir):
         if FIELDS[k][0] == "text":
             val = esc(val)  # 普通文本字段转义 LaTeX 特殊字符
         macros.append("\\providecommand{\\%s}{%s}" % (csname(k), val))
-    # 对话层配置
+    # 对话层配置（可选特性，默认关闭：缺键时 dialogue_enabled 生成 false）
     dialogue_keys = [k for k in FIELDS if k.startswith("dialogue_")]
     dialogue_defaults = {"dialogue_student_reveal": "prompt_only", "dialogue_enabled": "false"}
     for k in dialogue_keys:

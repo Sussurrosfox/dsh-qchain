@@ -392,7 +392,7 @@ python scripts/deliver.py self/                  # 交付汇总门禁（见步�
 ### 步骤 6：回归验证
 模板、宏定义或检查脚本改动后，运行 `python scripts/test_templates.py`（基于当前模板构造最小工程的真实编译回归）与 `python scripts/test_runtime.py`（F05–F08 证据链的 16 项运行时回归，临时目录、不触碰真实工程）。`examples/eg.tex` 系列与 `scripts/test_examples.sh` 仅作旧示例参考，不再充当模板回归证据。
 
-## 五、 对话层协议（可选；`dialogue_enabled: false` 时无需加载本节）
+## 五、 对话层协议（**可选特性，默认关闭**；`dialogue_enabled: true` 时才加载本节）
 
 对话层在现有生产协议上增加一种受控的叙事承载：将每个启用 section 开头的背景/动机段改造为短课堂片段（`sectiondialogue`），把首个入口题（通常是 Entry 题或首个 guided 题）的题干前置为“提问—猜测—检验—暂时结论”的引例对话（`exampledialogue`）。默认风格接近课堂讨论：角色提出异议并推动修正，台词简洁、数学动作明确，不写成戏剧对白或无关闲聊。**对话只改变叙事承载，不替代数学任务、证明链、题号与 qid**；`dialogue_enabled: false` 时完全沿用旧流程，未启用对话的旧 section 行为完全不变。TeX 环境与配置字段见 `references/tex-interface.md`。
 

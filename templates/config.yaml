@@ -38,18 +38,20 @@ output_format: both
 # / teaching(课堂教学交付模式：保留课时总时长预算约束，默认 90 分钟) / classroom(同 teaching)
 delivery_profile: self_study
 
-# --- 对话层（可选；sectiondialogue / exampledialogue）---
-# enabled 取 true / false / 逗号分隔的小节列表（如 sec0,sec1，用于分节逐步改造）；
-# false 时完全沿用旧流程，任何对话块都会被 check_dialogue.py 判为配置矛盾。
+# --- 对话层（**可选特性，默认关闭**；sectiondialogue / exampledialogue）---
+# 默认 dialogue_enabled: false —— 不写该键或写 false 均视为关闭，完全沿用旧流程；
+# 关闭时若切片里出现对话块，check_dialogue.py 会判为配置矛盾（不会静默放行）。
+# 需要课堂对话体时，把该键显式改成 true（全节启用）或逗号分隔的小节列表
+# （如 sec0,sec1，用于分节逐步改造）——这是纯粹的 **opt-in** 开关。
 # 单节关闭写法：在该 secN.tex 内加注释 `% dialogue: off-section <理由>` 或
 # `% dialogue: off-example <理由>`（理由必填，登记于 overview-guide/coverage-map）。
-dialogue_enabled: true
-dialogue_section_opening: true   # 每个启用小节必须有且仅有一个 sectiondialogue
-dialogue_example_opening: true   # 每个启用小节的首个入口题必须有绑定的 exampledialogue
-dialogue_max_section_turns: 8    # sectiondialogue 台词句数上限（\speaker 计数）
-dialogue_max_example_turns: 6    # exampledialogue 台词句数上限
-dialogue_student_reveal: prompt_only   # prompt_only（学生版隐藏 \dlgteacher）| full（全显）
-dialogue_require_coverage_hook: true   # 对话块必须在 coverage-map.md 有承接记录
+dialogue_enabled: false          # 可选：true / false / sec0,sec1 列表；默认 false（关闭）
+dialogue_section_opening: true   # 仅启用时生效：每个启用小节必须有且仅有一个 sectiondialogue
+dialogue_example_opening: true   # 仅启用时生效：每个启用小节的首个入口题必须有 exampledialogue
+dialogue_max_section_turns: 8    # 仅启用时生效：sectiondialogue 台词句数上限（\speaker 计数）
+dialogue_max_example_turns: 6    # 仅启用时生效：exampledialogue 台词句数上限
+dialogue_student_reveal: prompt_only   # 仅启用时生效：prompt_only（学生版隐藏 \dlgteacher）| full（全显）
+dialogue_require_coverage_hook: true   # 仅启用时生效：对话块必须在 coverage-map.md 有承接记录
 
 # --- Agent 派发参数（T1/T2/T4 fan-out；q_audit.md 多 Agent 证据链）---
 # 任务19（C12）派发契约：并发是「同时活跃的请求数」，不是「必须派发的请求数」。

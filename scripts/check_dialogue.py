@@ -10,10 +10,10 @@ check_dialogue.py — 对话层（sectiondialogue / exampledialogue）结构与�
 
 检查内容（sec*.tex 以 main.tex 的 \input 顺序为准）：
 
-  配置与启用范围：
-  1. config.yaml 的 dialogue_enabled 取 false 时，任何对话块都判失败
-     （配置矛盾）；取 true 时全部小节启用；取 sec0,sec1 列表时只有列表内
-     小节启用（用于分节逐步改造），列表外小节出现对话块判失败。
+  配置与启用范围（对话层是可选特性，**默认关闭**）：
+  1. config.yaml 未写 dialogue_enabled（缺键默认关闭）或其值为 false 时，
+     任何对话块都判失败（配置矛盾）；取 true 时全部小节启用；取 sec0,sec1
+     列表时只有列表内小节启用（用于分节逐步改造），列表外小节出现对话块判失败。
   2. 启用小节可用注释 `% dialogue: off-section <理由>` /
      `% dialogue: off-example <理由>` 单项关闭（理由必填）。
 

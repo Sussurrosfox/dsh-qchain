@@ -77,10 +77,10 @@ def is_dialogue_enabled_for_sec(section_name, cfg):
         }
         return sec_clean in enabled_secs
 
-    # 若配置了 dialogue_max_section_turns > 0，默认启用对话
-    if cfg.get("dialogue_max_section_turns", 0) > 0:
-        return True
-
+    # 对话层是可选特性且**默认关闭**：只有 config.yaml 显式设置
+    # dialogue_enabled（或 dialogue.enabled）为真值/小节列表时才计对话加成。
+    # 旧实现见 dialogue_max_section_turns > 0 就默认启用，会让"只调回合上限、
+    # 没写开关"的工程被隐式打开对话层，与 check_dialogue.py 的缺省关闭口径冲突。
     return False
 
 
