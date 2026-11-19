@@ -501,7 +501,7 @@ class TestEstimateMinutes(unittest.TestCase):
         self.assertEqual(qid_map["p-sec2-1"]["sub_items"], 2)
 
     def test_12_box_items_are_not_questions(self):
-        """12. 无 probchain 的叙述切片：内容盒内 \item 与无作答载体的列表项都不是题目。"""
+        r"""12. 无 probchain 的叙述切片：内容盒内 \item 与无作答载体的列表项都不是题目。"""
         sec0_tex = r"""\section*{I 开篇}
 
 \begin{microknowledge}[阅读约定]
@@ -528,7 +528,7 @@ class TestEstimateMinutes(unittest.TestCase):
         self.assertEqual(tasks, [], "内容盒/参考文献列表不应产生题目单元")
 
     def test_13_legacy_task_needs_answer_carrier(self):
-        """13. 旧式切片里带作答载体的 \item 仍算题目（豁免不能过头）。"""
+        r"""13. 旧式切片里带作答载体的 \item 仍算题目（豁免不能过头）。"""
         legacy_tex = r"""\section*{I 旧式切片}
 % qid: old-1
 \item 计算 $1+1=$ \fillin[$2$]{10mm}[1/2/3]
