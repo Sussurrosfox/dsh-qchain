@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   resolveStageRoute, buildDispatchPrompt, parseSubagentFiles, appendDebugRecord, safeJoinSelf,
+  clampConcurrencyToPlan,
 } from './scripts/dispatch_runtime.mjs';
 import {
   resolveAttemptPolicy, classifyDispatchError, shouldRetryAttempt, createAttemptAbort,
@@ -1864,7 +1865,39 @@ export function apply(ctx, config = {}) {
             + '并发值只能是 0（自动）或 1..16 的整数）',
         };
       }
-      const maxConcurrency = dispatchPolicy.effective_concurrency;
+      // ---- 计划并发上限收敛（与流水线「并发越界」校验同源）----------------
+      // 流水线在 section_batch / t4 节点用**计划文件里的 max_concurrency** 当 cap，
+      // 实测宿主在飞数一旦超过 cap 就按正确性阻断 HALT
+      // （section_batch_nodes.py:2860「并发越界：本批实测宿主在飞 N > 计划并发上限 M」）。
+      // 派发工具若按工具入参放行更大的并发，等于主动踩爆这次校验：派发成功、
+      // 产物齐全，流水线却被拦下。这里按计划 cap 收敛并在摘要里显式说明。
+      const planConcurrencyCap = (() => {
+        try {
+          const ids = new Set(
+            (Array.isArray(requests) ? requests : [])
+              .map((r) => String((r && r.batch_id) || ''))
+              .filter(Boolean));
+          if (ids.size !== 1) return null;
+          const batchId = [...ids][0];
+          let planRel = '';
+          const index = qdReadJson(qdBatchIndexPath(selfDir, batchId));
+          if (index) planRel = String(index.plan_rel || '');
+          if (!planRel) planRel = '.pd/dispatch-plan.json';
+          const plan = qdReadJson(path.join(selfDir, planRel));
+          if (!plan || String(plan.batch_id || '') !== batchId) return null;
+          const cap = Number(plan.max_concurrency);
+          return Number.isInteger(cap) && cap > 0 ? cap : null;
+        } catch (_) {
+          return null;
+        }
+      })();
+      let maxConcurrency = dispatchPolicy.effective_concurrency;
+      let concurrencyNote = '';
+      const clamp = clampConcurrencyToPlan(maxConcurrency, planConcurrencyCap);
+      if (clamp.clamped) {
+        concurrencyNote = clamp.note;
+        maxConcurrency = clamp.effective;
+      }
       const modelMap = (inputs.model_map && typeof inputs.model_map === 'object')
         ? inputs.model_map : {};
       // 路由：完整 stage → 最长已配置前缀 → 更短前缀 → DEFAULT（见 scripts/dispatch_runtime.mjs）
@@ -2974,6 +3007,7 @@ export function apply(ctx, config = {}) {
           + ` ｜ 并发上限 concurrency_limit: ${dispatchPolicy.concurrency_limit}`
           + ` ｜ 宿主能力: ${capabilityNote}`,
         ...(batchHint ? [batchHint] : []),
+        ...(concurrencyNote ? [concurrencyNote] : []),
         ...(batchObservation
           ? [`并发观测（口径 ${batchObservation.observed_scope}，仅宿主调用窗口）:`
             + ` 峰值在飞 ${batchObservation.peak_observed_host_in_flight}`
@@ -3013,6 +3047,9 @@ export function apply(ctx, config = {}) {
         concurrency_source: dispatchPolicy.concurrency_source,
         concurrency_limit: dispatchPolicy.concurrency_limit,
         effective_concurrency: maxConcurrency,
+        planned_concurrency_cap: planConcurrencyCap,
+        concurrency_clamped: !!concurrencyNote,
+        concurrency_note: concurrencyNote || null,
         worker_max_concurrency: dispatchPolicy.worker_max_concurrency,
         capability_verified: dispatchPolicy.capability_verified,
         serial_reason: dispatchPolicy.serial_reason,

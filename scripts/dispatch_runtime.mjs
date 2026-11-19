@@ -122,6 +122,36 @@ export function normalizeScopes(request) {
   return out;
 }
 
+/**
+ * 计划并发上限收敛（与流水线「并发越界」校验同源）。
+ *
+ * 流水线在 section_batch / t4 节点拿**计划文件里的 max_concurrency**当 cap，
+ * 实测宿主在飞数一旦超过 cap 就按正确性阻断 HALT
+ * （`workflow/nodes/section_batch_nodes.py` 「并发越界：本批实测宿主在飞 N > 计划并发上限 M」）。
+ * 派发工具若按工具入参放行更大的并发，就会「派发成功、产物齐全、流水线却被拦下」。
+ * 因此这里统一收敛：请求 > 计划上限时按计划上限执行，并给出可追溯提示。
+ *
+ * @param {number} requested 解析后的执行并发（工具入参/配置/档位）
+ * @param {number|null|undefined} planMax 计划文件里的 max_concurrency（无效/缺失传 null）
+ * @returns {{effective:number, cap:number|null, clamped:boolean, note:string}}
+ */
+export function clampConcurrencyToPlan(requested, planMax) {
+  const req = Number(requested);
+  const effectiveReq = Number.isInteger(req) && req > 0 ? req : 1;
+  const cap = Number(planMax);
+  const capOk = Number.isInteger(cap) && cap > 0 ? cap : null;
+  if (capOk && effectiveReq > capOk) {
+    return {
+      effective: capOk,
+      cap: capOk,
+      clamped: true,
+      note: `并发收敛：请求 ${effectiveReq} 超本批计划上限 ${capOk}，已按计划上限执行`
+        + '（超限会触发流水线「并发越界」正确性阻断，产物齐全也要人工排查）',
+    };
+  }
+  return { effective: effectiveReq, cap: capOk, clamped: false, note: '' };
+}
+
 export function outputProtocol(role, artifacts) {
   const list = artifacts.map((a) => `- ${a}`).join('\n');
   if (role === 'review') {

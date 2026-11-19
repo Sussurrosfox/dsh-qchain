@@ -640,3 +640,38 @@ test('E2E prompt 构造失败（越界产物/来源缺失）不会调用 subagen
     assert.deepEqual(guard.blocked, []);
   } finally { guard.restore(); rmrf(root); }
 });
+
+test('CONC-01 计划并发上限收敛：请求超计划上限按计划执行并给出可追溯提示', () => {
+  // 事故复盘（T4 批 bat-t4-a7a07690）：计划 max_concurrency=4，派发时传了 5，
+  // 宿真实在飞 5 → 流水线 section_batch 的「并发越界」正确性阻断 HALT
+  // （section_batch_nodes.py：并发越界：本批实测宿主在飞 5 > 计划并发上限 4）。
+  // 收敛必须发生在派发侧：申请 5 → 实执行 4，且提示写清原因。
+  const r = RT.clampConcurrencyToPlan(5, 4);
+  assert.equal(r.effective, 4);
+  assert.equal(r.cap, 4);
+  assert.equal(r.clamped, true);
+  assert.match(r.note, /并发收敛/);
+  assert.match(r.note, /并发越界/);
+});
+
+test('CONC-02 未超上限/无计划值时原样放行，绝不擅自降并发', () => {
+  const under = RT.clampConcurrencyToPlan(2, 4);
+  assert.equal(under.effective, 2, '未超上限不得被压低（低并发是合法选择）');
+  assert.equal(under.clamped, false);
+  assert.equal(under.note, '');
+
+  for (const bad of [null, undefined, 0, -3, 3.5, 'x']) {
+    const r = RT.clampConcurrencyToPlan(5, bad);
+    assert.equal(r.effective, 5, '计划值缺失/非法时不得凭空限制');
+    assert.equal(r.cap, null);
+    assert.equal(r.clamped, false);
+  }
+});
+
+test('CONC-03 请求值非法兜底为 1，等价时不算收敛', () => {
+  assert.equal(RT.clampConcurrencyToPlan(0, 4).effective, 1);
+  assert.equal(RT.clampConcurrencyToPlan(undefined, 4).effective, 1);
+  const eq = RT.clampConcurrencyToPlan(4, 4);
+  assert.equal(eq.effective, 4);
+  assert.equal(eq.clamped, false, '等于上限不算越界，不打提示');
+});
