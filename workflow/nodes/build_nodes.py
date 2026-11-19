@@ -806,55 +806,92 @@ def _run_render_gate(self_dir: str, fmt: str, run_id: Optional[str] = None
     return report
 
 
+_RE_SEC_MSG_TOKEN = re.compile(
+    r'(?<![0-9A-Za-z_])sec[0-9A-Za-z_-]*[0-9A-Za-z](?![0-9A-Za-z_-])')
+_SEC_NAME_HEAD = re.compile(r'^(sec[0-9A-Za-z]+)')
+
+
+def _sec_tokens_in_message(msg: str) -> List[str]:
+    r"""从一条 issue 消息按出现顺序提取节名候选（去重）。
+
+    覆盖 "卡片 sec6-07"、"qid=sec6-q1"、"sec6.tex" 等形态：候选 token
+    允许携带卡片号/题号/文件名后缀，统一截回节名本身（sec6-07 → sec6）。
+    集合名词（sec*.tex）与模板名（sec_template）不产生候选。
+    """
+    out: List[str] = []
+    for m in _RE_SEC_MSG_TOKEN.finditer(msg):
+        head = _SEC_NAME_HEAD.match(m.group(0))
+        if head and head.group(1) not in out:
+            out.append(head.group(1))
+    return out
+
+
+def _section_resolvable(sec: str, self_dir: str,
+                       expected_sections: List[str]) -> Optional[bool]:
+    r"""节名可否核实：expected 命中或盘上 secN.tex 存在。
+
+    两个核实通道都不可用（self_dir 为空且 expected 为空）时返回
+    None——无从核实，交由调用方决定是否采信消息 token。
+    """
+    if expected_sections and sec in expected_sections:
+        return True
+    if self_dir:
+        try:
+            return os.path.isfile(os.path.join(self_dir, sec + ".tex"))
+        except OSError:
+            return False
+    return None
+
+
 def _extract_render_target_sec(render_report: Dict[str, Any], self_dir: str,
                                expected_sections: List[str]) -> Optional[str]:
-    r"""渲染门禁失败 → 定位真正含违规记号的那个切片。
+    r"""渲染门禁失败 → 定位真正出问题的切片；定位不到返回 None。
 
-    check_render 的 issue 只报 HTML/PDF 侧现象（如 “.qc-math 含 KaTeX
-    不支持的宏 \bigsqcup, \pmod”），不带切片名。旧实现直接置
-    repair_target=None，node_repair_section 便回退到 active_section
-    （上一轮刚写完的 secN），把构建/渲染类全局失败误派给无关切片——
-    子 Agent 在干净切片上找不到违规项、只能原样返回，最终以
-    “产物未发生变化” 熔断停机（GR.5 死循环事故）。
+    GR.5 事故复盘（2026-11 \fillin 事故）：KaTeX 不支持 \fillin 时，
+    上一版实现从 issue 消息提取宏名后按 expected 顺序回扫 sec*.tex、
+    返回首个含该宏的节——\fillin 是流水线原生宏、每节都有 → 永远
+    返回 sec0，返修代理在无关的 sec0 上把预算烧穿 3/3 仍无可修。
+    宏名扫库兜底由此【彻底删除】：对原生宏它只会自信地给出错误答案。
+    （更早的实现置 repair_target=None，node_repair_section 回退
+    active_section 造成同型的 GR.5 死循环。）
 
-    这里把 issue 里的宏名抽出来，回扫各 sec*.tex，按 expected 顺序返回
-    第一个真正命中的切片；全部不命中则返回 None（交由上游决定）。
+    三级优先：
+    ① 消息定位——扫【全部】issue 消息中的节 token（"卡片 sec6-07"、
+       "qid=sec6-q1"、"sec6.tex" 等形态），按报告顺序返回首个可核实的
+       节（可核实 = expected 命中或盘上 secN.tex 存在；两个通道都
+       不可用时采信消息 token）；
+    ② 结构化定位——读报告（raw_report 或顶层）的 section_deltas
+       （check_render v1.5+ 逐节槽位/选项差分台账），返回首个非零
+       差分节（html 侧为 null 的条目不可比，跳过）；
+    ③ 都没有 → None，交由 decide_route 以"无法定位到具体切片"HALT
+       （停机而非盲改；见 issues.py decide_route 的 None 停机分支）。
     """
     if not render_report:
         return None
-    macros: set = set()
-    for iss in render_report.get("issues", []) or []:
-        msg = iss.get("message") or ""
-        m = re.search(r'不支持的宏\s+(.+)$', msg)
-        if m:
-            for tok in re.split(r'[,\s]+', m.group(1)):
-                tok = tok.strip().strip(',')
-                if tok:
-                    macros.add(tok)
-        for tok in re.findall(r'\\[a-zA-Z]+', msg):
-            macros.add(tok)
-    if not macros:
-        return None
-    secs = list(expected_sections or [])
-    if self_dir and not secs:
-        try:
-            secs = sorted(
-                os.path.splitext(f)[0] for f in os.listdir(self_dir)
-                if re.match(r'^sec\w+\.tex$', f)
-            )
-        except OSError:
-            secs = []
-    for sec in secs:
-        if not self_dir:
-            break
-        path = os.path.join(self_dir, sec + ".tex")
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                text = fh.read()
-        except OSError:
+    # ① 消息定位：全部 issue 逐条扫，报告顺序即优先级
+    for iss in render_report.get("issues") or []:
+        for sec in _sec_tokens_in_message(iss.get("message") or ""):
+            resolvable = _section_resolvable(sec, self_dir, expected_sections)
+            if resolvable is None or resolvable:
+                return sec
+    # ② 结构化定位：raw_report=GateReport 携带的全量原始 JSON；直传
+    # 裸报告时顶层即原始字段——与 _extract_compare_target_sec 同一解包
+    raw = render_report.get("raw_report") or render_report
+    for entry in raw.get("section_deltas") or []:
+        if not isinstance(entry, dict):
             continue
-        if any(mac in text for mac in macros):
+        pairs = ((entry.get("slots_tex"), entry.get("slots_html")),
+                 (entry.get("options_tex"), entry.get("options_html")))
+        if not any(isinstance(a, int) and isinstance(b, int) and a != b
+                   for a, b in pairs):
+            continue
+        sec = entry.get("section")
+        if not sec:
+            continue
+        resolvable = _section_resolvable(sec, self_dir, expected_sections)
+        if resolvable is None or resolvable:
             return sec
+    # ③ 无可定位信息 → None（上游 decide_route 停机，不盲猜 sec0）
     return None
 
 

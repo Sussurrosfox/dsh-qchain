@@ -470,6 +470,101 @@ class ROUTE03_NoAgentForReviewInfoAndMechanical(NodeBase):
 
 
 # ---------------------------------------------------------------------------
+# ROUTE-WP4（docs/fix-plan-20261119.md）：对话 hook 承接记录缺失 → 覆盖表路由
+# ---------------------------------------------------------------------------
+
+_HOOK_MSG = ("sec0.tex: coverage-map.md 缺少本小节的 dialogue-hook 承接记录"
+             "（记录行须含 dialogue-hook 与小节名 sec0）")
+
+
+class ROUTE_WP4_DialogueHookRecordRoutesToCoverageMap(NodeBase):
+    """WP-4：hook 记录缺失的违规本体在 coverage-map.md，绝不派 secN 返修。
+
+    事故回放：旧版 check_dialogue 把这类错误归 DIALOGUE_OTHER → 路由派
+    sec0 返修专员 → 派发单白名单 artifacts=["sec0.tex"] 永远写不了
+    coverage-map.md → sec0 预算 2/2 烧穿 → HALT repair_budget_exhausted。
+    """
+
+    def test_hook_record_code_targets_coverage_map(self):
+        # (a) 新码：直接命中 CODE_ROUTES 的 coverage-map.md 字面量目标。
+        issue = iss.normalize_issue(
+            {"severity": "error", "code": "DIALOGUE_HOOK_RECORD_MISSING",
+             "message": _HOOK_MSG}, gate="check_dialogue")
+        self.assertEqual(issue["category"], "dialogue_hook_record")
+        self.assertEqual(issue["repair_kind"], "agent")
+        self.assertEqual(issue["repair_target"], "coverage-map.md")
+        self.assertTrue(issue["blocking"])
+        d = iss.decide_route([issue])
+        self.assertEqual((d["action"], d["repair_target"]),
+                         ("REPLAN", "coverage-map.md"))
+        self.assertTrue(d["dispatch_agent"])
+
+    def test_legacy_dialogue_other_with_coverage_map_remapped(self):
+        # (b) 旧报告兼容：DIALOGUE_OTHER + 消息含 coverage-map.md → 同样
+        # 指向 coverage-map.md；原始码保留在 evidence.raw，不改旧报告。
+        issue = iss.normalize_issue(
+            {"severity": "error", "code": "DIALOGUE_OTHER",
+             "message": _HOOK_MSG}, gate="check_dialogue")
+        self.assertEqual(issue["code"], "DIALOGUE_HOOK_RECORD_MISSING")
+        self.assertEqual(issue["category"], "dialogue_hook_record")
+        self.assertEqual(issue["repair_target"], "coverage-map.md")
+        self.assertEqual(issue["evidence"]["raw"]["code"], "DIALOGUE_OTHER")
+        d = iss.decide_route([issue])
+        self.assertEqual((d["action"], d["repair_target"]),
+                         ("REPLAN", "coverage-map.md"))
+        # 防御不外溢：DIALOGUE_OTHER 但消息不含 coverage-map.md →
+        # 维持既有 secN 返修语义（定位 sec1 → REPAIR_SECTION sec1）。
+        plain = iss.normalize_issue(
+            {"severity": "error", "code": "DIALOGUE_OTHER",
+             "message": "sec1.tex:14: 对话末句不符合悬置原则"},
+            gate="check_dialogue")
+        self.assertEqual((plain["category"], plain["repair_target"]),
+                         ("dialogue_generic", "sec1"))
+
+    def test_mixed_report_first_agent_target_is_coverage_map(self):
+        # (c) 混合报告顺序语义：hook 记录错误在前 → decide_route 按报告
+        # 序取首个 agent 目标 = coverage-map.md；其后各 secN 依次留在
+        # blocking_issues，修复一轮重跑门禁后按同一语义继续派发。
+        issues = [
+            iss.normalize_issue(
+                {"severity": "error", "code": "DIALOGUE_HOOK_RECORD_MISSING",
+                 "message": _HOOK_MSG}, gate="check_dialogue"),
+            iss.normalize_issue(
+                {"severity": "error", "code": "DIALOGUE_OTHER",
+                 "message": "sec1.tex:14: 对话末句不符合悬置原则"},
+                gate="check_dialogue"),
+            iss.normalize_issue(
+                {"severity": "error", "code": "DIALOGUE_OTHER",
+                 "message": "sec2.tex:20: 对话块认知冲突触发词不足 2 处"},
+                gate="check_dialogue"),
+        ]
+        d = iss.decide_route(issues)
+        self.assertEqual((d["action"], d["repair_target"]),
+                         ("REPLAN", "coverage-map.md"))
+        self.assertEqual([i["repair_target"] for i in d["blocking_issues"]],
+                         ["coverage-map.md", "sec1", "sec2"])
+        # 反序报告（secN 错误在前）维持既有「报告序优先」语义：首个派
+        # secN；hook 错误在后续轮次门禁重跑时按新路由派 coverage-map.md
+        # ——顺序语义未改，改的是每个目标都变得可修复。
+        d2 = iss.decide_route(list(reversed(issues)))
+        self.assertEqual((d2["action"], d2["repair_target"]),
+                         ("REPAIR_SECTION", "sec2"))
+
+    def test_dialogue_gate_report_routes_coverage_map_in_node(self):
+        # 端到端（t3_checks 节点层，真实报告形态 {severity,code,message,
+        # artifact}）：check_dialogue 携带新码 → REPLAN coverage-map.md，
+        # 不再是旧事故的 REPAIR_SECTION sec0。
+        dlg = rep("check_dialogue", "REJECT", raw={"issues": [
+            {"severity": "error", "code": "DIALOGUE_HOOK_RECORD_MISSING",
+             "message": _HOOK_MSG, "artifact": "sec0.tex"},
+        ]})
+        patch = self.checks(check_dialogue=dlg)
+        self.assertEqual(patch["routing_action"], "REPLAN")
+        self.assertEqual(patch["repair_target"], "coverage-map.md")
+        self.assertNotEqual(patch["routing_action"], "REPAIR_SECTION")
+
+
+# ---------------------------------------------------------------------------
 # ROUTE-04
 # ---------------------------------------------------------------------------
 

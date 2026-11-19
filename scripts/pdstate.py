@@ -36,6 +36,13 @@ F06 attempt 机制：派发前先 `start` 创建 attempt，候选写在独占目
   record <task> [--tokens-in N] [--tokens-out N] [--retries N] [--model M]
                             记录每任务成本（宿主提供实际 usage 时；缺失即
                             留空，不填写估算调用量）
+  contract [--thread-id ID] [--db F]
+                            只读打印冻结 intent_contract（execution_config 全量
+                            + digest + frozen_at）、生效返修限额与 limits_source
+                            （优先级链 ops_override > 冻结契约 > state > config
+                            > profile 默认）、ops-override 文件在场性与其
+                            per/total 值。纯查询：不写任何文件、不要求
+                            stage==HALTED（--show 缺省默认开，仅为可读性保留）
 
 退出码: 0=成功, 1=契约冲突（stale/状态非法/候选或证据不符）, 2=缺少输入。
 """
@@ -45,6 +52,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import time
 
@@ -608,6 +616,198 @@ def cmd_record(pdir, run, path, args):
     return 0
 
 
+# ---------------------------------------------------------------------------
+# WP-14：契约优先级可观测（纯只读：不写任何文件、不要求 stage==HALTED）
+# ---------------------------------------------------------------------------
+
+_SKIP = object()  # 单行解码跳过哨兵（empty/未知类型/坏 blob；pickle 一律拒绝）
+_MSG_UNPACK = None  # 延迟选择的 msgpack 解码器（msgpack → ormsgpack 兜底）
+
+
+def _decode_write_value(vtype, blob):
+    """按 SqliteSaver 的 value_type 语义解码一行 writes 值。
+
+    覆盖 langgraph JsonPlusSerializer 的闭集：msgpack / json / null / bytes /
+    bytearray；``empty`` 与未知类型返回 ``_SKIP``，单行坏值绝不毁掉整份
+    只读报告——这与 checkpoint 后端的 _JsonOnlySerde 同样拒绝 pickle。
+    """
+    global _MSG_UNPACK
+    if vtype == "null":
+        return None
+    if vtype == "msgpack":
+        if _MSG_UNPACK is None:
+            try:
+                import msgpack
+                _MSG_UNPACK = lambda b: msgpack.unpackb(  # noqa: E731
+                    b, raw=False, strict_map_key=False)
+            except ImportError:
+                import ormsgpack
+                _MSG_UNPACK = ormsgpack.unpackb
+        try:
+            return _MSG_UNPACK(blob)
+        except Exception:
+            return _SKIP
+    if vtype == "json":
+        try:
+            return json.loads(blob.decode("utf-8", errors="replace"))
+        except Exception:
+            return _SKIP
+    if vtype in ("bytes", "bytearray"):
+        return bytes(blob)
+    return _SKIP  # empty / 未知类型（含 pickle：安全姿态与后端一致）
+
+
+def _merge_channel_writes(db_path, thread_id):
+    """按写入顺序 later-wins 合并 thread 的通道差分（WP-12 踩坑：检查点是
+    逐检查点差分，最新快照可能只有部分通道，必须全量重放）。
+
+    最小实现：``SELECT channel, value_type, value FROM writes WHERE thread_id=?``
+    按 rowid 升序（即写入顺序）逐行解码覆盖；忽略 ``branch:to:*``（子图分支
+    通道不参与主线状态）。只读打开分三层（越上越零副作用）：
+
+    1. ``immutable=1``（且无 -wal 伴生文件）：真零触碰——不建 -wal/-shm、
+       不动锁与 mtime；无 -wal 即主库文件已含全部提交数据，读它就是全量。
+    2. ``mode=ro``：-wal 在场（活跃 run）时的正确读法（immutable 会漏掉
+       wal 帧）；对 WAL 库加读锁可能触碰既有 -shm 的 mtime——这是任何
+       sqlite WAL 读者（含 langgraph 自身）的固有行为，非本命令的写入。
+    3. 普通连接：极端兜底（WAL 待恢复等）。
+
+    返回 (合并 state dict, 行数, 跳过行数)。
+    """
+    uri_path = db_path.replace("\\", "/").replace("?", "%3f").replace("#", "%23")
+    conn = None
+    if not os.path.exists(db_path + "-wal"):
+        try:
+            conn = sqlite3.connect("file:%s?immutable=1" % uri_path, uri=True)
+            conn.execute("SELECT count(*) FROM writes").fetchone()
+        except sqlite3.Error:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            conn = None
+    if conn is None:
+        try:
+            conn = sqlite3.connect("file:%s?mode=ro" % uri_path, uri=True)
+            conn.execute("SELECT count(*) FROM writes").fetchone()
+        except sqlite3.Error:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            conn = sqlite3.connect(db_path)  # 最后兜底（WAL 待恢复等）
+    try:
+        rows = conn.execute(
+            "SELECT channel, value_type, value FROM writes"
+            " WHERE thread_id=? AND channel NOT LIKE 'branch:to:%'"
+            " ORDER BY rowid", (thread_id,)).fetchall()
+    finally:
+        conn.close()
+    state, n_rows, n_skip = {}, 0, 0
+    for ch, vtype, blob in rows:
+        n_rows += 1
+        value = _decode_write_value(vtype, blob)
+        if value is _SKIP:
+            n_skip += 1
+            continue
+        state[ch] = value
+    return state, n_rows, n_skip
+
+
+def cmd_contract(pdir, args):
+    """只读打印冻结执行契约、生效返修限额与来源、ops-override 在场性。
+
+    定位复用 recovery._locate，限额解释只读复用 workflow.repair_budget
+    （resolve_limits / limits_source / load_ops_override——与
+    repair_nodes.plan_repair 同一口径）。不写任何文件、不要求
+    stage==HALTED、不读 run.json。
+    """
+    if recovery is None:
+        print("[pdstate] 当前环境缺少 workflow.recovery（langgraph 未安装？）")
+        return 2
+    try:
+        self_dir, db_path = recovery._locate(pdir, getattr(args, "db", None))
+    except recovery.RecoveryError as exc:
+        print("[pdstate] [contract] %s" % exc)
+        return 2
+    try:
+        from workflow import repair_budget  # noqa: E402
+    except Exception as exc:
+        print("[pdstate] [contract] 无法导入 workflow.repair_budget: %s" % exc)
+        return 2
+
+    thread_id = getattr(args, "thread_id", None) or "qchain_session"
+    try:
+        state, n_rows, n_skip = _merge_channel_writes(db_path, thread_id)
+    except ImportError:
+        print("[pdstate] [contract] 缺少 msgpack/ormsgpack，无法解码通道写入")
+        return 2
+    except sqlite3.Error as exc:
+        print("[pdstate] [contract] 读检查点库失败: %s" % exc)
+        return 2
+
+    print("[pdstate] contract — 只读契约/限额查询（不写文件、不要求 HALT）")
+    print("[pdstate] 工作区: %s" % self_dir)
+    print("[pdstate] 检查点库: %s" % db_path)
+    if n_rows:
+        print("[pdstate] thread=%s：按写入顺序合并 %d 行通道写入"
+              "（later-wins；跳过 %d 行）" % (thread_id, n_rows, n_skip))
+    else:
+        print("[pdstate] [警告] thread=%s 无通道写入（合并状态为空；"
+              "thread_id 是否正确？）" % thread_id)
+
+    contract = state.get("intent_contract")
+    print("① 冻结 intent_contract（通道合并值）:")
+    if isinstance(contract, dict):
+        print("    frozen_at: %s" % contract.get("frozen_at"))
+        print("    digest:    %s" % contract.get("digest"))
+        print("    title:     %s" % contract.get("title"))
+        ec = contract.get("execution_config")
+        if isinstance(ec, dict):
+            print("    execution_config: %s"
+                  % json.dumps(ec, ensure_ascii=False, sort_keys=True))
+        else:
+            print("    execution_config: 无")
+    else:
+        print("    无（该 thread 未冻结 intent_contract；限额按"
+              " state/config/profile 链解释）")
+
+    lim_state = dict(state)
+    lim_state.setdefault("self_dir", self_dir)
+    repair_cfg = repair_budget.load_repair_overrides(self_dir)
+    per_scope, total, profile = repair_budget.resolve_limits(lim_state, repair_cfg)
+    print("② 生效返修限额: per_scope=%s, total=%s, profile=%s"
+          % (per_scope, "无上限" if total is None else total, profile))
+    print("    limits_source=%s"
+          % repair_budget.limits_source(lim_state, repair_cfg))
+    print("    优先级链: ops_override(self/.pd/repair-ops-override.json) >"
+          " 冻结 execution_config > state 显式覆盖 > config.yaml >"
+          " profile 默认（legacy 3/无上限；faithful_fast 2/6）")
+
+    ops_path = os.path.join(self_dir, ".pd", "repair-ops-override.json")
+    if os.path.isfile(ops_path):
+        ops = repair_budget.load_ops_override(self_dir)
+        per_disp = ops.get("repair_per_scope_limit", "未设置")
+        if "repair_total_limit" in ops:
+            raw_total = ops["repair_total_limit"]
+            tot_disp = "null（解除全局上限）" if raw_total is None else raw_total
+        else:
+            tot_disp = "未设置"
+        print("③ ops-override 文件: 在场")
+        print("    repair_per_scope_limit=%s, repair_total_limit=%s"
+              % (per_disp, tot_disp))
+        if not ops:
+            print("    （文件存在但 JSON 损坏/值非法：按未设置处理）")
+    else:
+        print("③ ops-override 文件: 不在场（%s）" % ops_path)
+        print("    预算提升正道（均需真人签名批准，严禁 Agent 自我豁免）："
+              "pdstate.py recover --action relax_budget，"
+              "或人工落盘 repair-ops-override.json")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="运行契约与候选提交")
     ap.add_argument("project", help="项目目录（self/）")
@@ -647,6 +847,14 @@ def main():
     p.add_argument("--thread-id", default="qchain_session")
     p.add_argument("--db", default=None)
     p.add_argument("--dry-run", action="store_true")
+    # WP-14：契约优先级可观测——只读查询冻结契约与生效限额
+    p = sub.add_parser("contract")
+    p.add_argument("--show", action="store_true", default=True,
+                   help="打印契约与限额（缺省默认开；本子命令只有展示模式）")
+    p.add_argument("--thread-id", default="qchain_session",
+                   help="检查点 thread（与 recover 同缺省）")
+    p.add_argument("--db", default=None,
+                   help="显式指定检查点库路径（缺省按 self/项目根自动定位）")
     args = ap.parse_args()
     pdir = os.path.abspath(args.project)
     if not os.path.isdir(pdir):
@@ -680,6 +888,10 @@ def main():
         print("[pdstate] 备份: %s" % led.get("backup"))
         print("[pdstate] 台账: %s" % led.get("ledger"))
         return 0
+
+    if args.cmd == "contract":
+        # 只读查询：看的是检查点状态，不读 run.json、不持 _RunLock、不写任何文件
+        return cmd_contract(pdir, args)
 
     if args.cmd == "init":
         with _RunLock(pdir):

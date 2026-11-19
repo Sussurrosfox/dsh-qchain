@@ -33,6 +33,10 @@ import os
 import shutil
 from typing import Any, Dict, List, Optional, Tuple
 
+# WP-1：契约同步只依赖纯 stdlib 的 contracts（无 langgraph，延迟导入风格不受
+# 影响）；镜像写复用 _atomic_write_json 保证与 Phase 0 冻结时字节级同一格式。
+from .contracts import CONTRACT_REL, _atomic_write_json, canonical_digest
+
 HALT_ACTIONS: Tuple[str, ...] = (
     "abandon_dispatch",
     "reroute_to",
@@ -106,6 +110,25 @@ def build_halt_payload(*, cause: str, reason: str, gate: str = "",
 # 动作 → update_state 补丁（纯函数，便于测试）
 # ---------------------------------------------------------------------------
 
+def _pending_dispatch_id(pending: Any) -> str:
+    """归一挂起派发单的 id（WP-2）。
+
+    state 里的挂起单有两种历史形态：旧检查点是请求文件路径字符串
+    （``.pd/agent-requests/dsp-x.json``），现在是 build_request 生成的
+    **字典**（``{dispatch_id, stage, role, artifacts, ...}``）。统一归一成
+    裸 id 再精确比对——直接 ``str()`` 整个字典会让比对永远不等，撤单入口
+    形同虚设。
+
+    * dict → ``dispatch_id``（兼容历史热修的 id / path 兜底，均缺则 ""）；
+    * str → basename（剥掉目录；.json 后缀由比对侧兼容）；
+    * None → ""。
+    """
+    if isinstance(pending, dict):
+        return str(pending.get("dispatch_id") or pending.get("id")
+                   or pending.get("path") or "")
+    return os.path.basename(str(pending or ""))
+
+
 def _patch_for(action: str, *, self_dir: str, target: Optional[str],
                dispatch_id: Optional[str], budgets: Dict[str, int],
                reason: str, halt_state: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
@@ -118,21 +141,15 @@ def _patch_for(action: str, *, self_dir: str, target: Optional[str],
              "routing_action": "PROCEED"}
 
     if action == "abandon_dispatch":
-        # 挂起单在 state 里是**字典**（{dispatch_id, stage, role, artifacts, ...}），
-        # 不是路径字符串。直接 str() 整个字典会让下面的 basename 比对永远不等，
-        # 于是合法撤销也被判"不一致（拒绝撤销别的单）"——撤单入口事实上失效。
-        raw = halt_state.get("pending_dispatch") or ""
-        if isinstance(raw, dict):
-            cur = str(raw.get("dispatch_id") or raw.get("id")
-                      or raw.get("path") or "")
-        else:
-            cur = str(raw)
+        # 挂起单的两种历史形态（路径串 / 字典）统一经 _pending_dispatch_id
+        # 归一成裸 id 后再精确比对——直接 str() 整个字典会让比对永远不等，
+        # 合法撤销也被判"不一致（拒绝撤销别的单）"，撤单入口事实上失效。
+        cur = _pending_dispatch_id(halt_state.get("pending_dispatch"))
         want = str(dispatch_id or "")
         # 精确比对派发单 id（basename 可能带 .json 后缀）。
         # 子串包含会把 want="dsp-1" 误认成挂起的 "dsp-12.json"——防误撤变成误放行。
         if want and cur:
-            cur_base = os.path.basename(cur)
-            if cur_base and cur_base not in (want, want + ".json"):
+            if cur not in (want, want + ".json"):
                 raise RecoveryError(
                     "要求的派发单 %s 与当前挂起 %s 不一致（拒绝撤销别的单）"
                     % (want, cur))
@@ -174,6 +191,31 @@ def _patch_for(action: str, *, self_dir: str, target: Optional[str],
         patch = dict(clear)
         patch.update({"stage": "T3_CHECKS_PENDING", "execution_config": cfg,
                       "repair_halt": None, "pending_dispatch": None})
+        # WP-1（2026-11-19 事故）：resume 侧（execution_policy.resolve_resume）
+        # 逐键比对检查点顶层与 intent_contract 通道的 execution_config——只
+        # patch 前者、漏掉后者，下一次 resume 必然 [EXECUTION_CONTRACT_CONFLICT]
+        # （实测：relax 3/12 成功、checkpoint 已变 3/12，resume 仍被拒）。
+        # 契约同步写入与 state 同一组的**生效后**上限（max 只抬不降的终值，
+        # 而非命令行原始值——只给 per 不给 total 时，写原始 tot=0 会把契约
+        # total 降到 0、state 却保 max()，等于重造同一类冲突）；digest 按
+        # 冻结时同一口径重算（canonical_digest，排除 digest/frozen_at 两键，
+        # frozen_at 保持历史不动）；policy_digest 等其余执行字段原样保留。
+        # 旧检查点没有契约通道、或旧契约没有执行块（contracts.C1 之前的
+        # 形状）时跳过同步、不抛错——恢复通道绝不能因兼容问题把人卡得更死。
+        contract = halt_state.get("intent_contract")
+        if isinstance(contract, dict) and isinstance(
+                contract.get("execution_config"), dict):
+            contract_cfg = dict(contract["execution_config"])
+            if per > 0:
+                contract_cfg["repair_max_per_scope"] = cfg["repair_max_per_scope"]
+            if total > 0:
+                contract_cfg["repair_max_total"] = cfg["repair_max_total"]
+            new_contract = dict(contract)
+            new_contract["execution_config"] = contract_cfg
+            new_contract["digest"] = canonical_digest(
+                {k: v for k, v in new_contract.items()
+                 if k not in ("digest", "frozen_at")})
+            patch["intent_contract"] = new_contract
         return "repair_await", patch
 
     # retry_gate
@@ -290,6 +332,21 @@ def recover(self_dir: str, *, action: str, approved_by: str,
     }
     if ledger_warn:
         ledger["contract_warning"] = ledger_warn
+    # WP-2 审计：retry_gate 会清空挂起单——被丢弃的派发 id 必须可追责
+    # （dict 形取 dispatch_id；取不到则 None）。现状只记 reason，丢单不可审计。
+    if action == "retry_gate":
+        ledger["dropped_dispatch_id"] = (
+            _pending_dispatch_id(state.get("pending_dispatch")) or None)
+    # WP-1 审计：新旧上限进台账（事故复盘时 per_scope/total 漂移可直接核对）。
+    if action == "relax_budget":
+        old_cfg = state.get("execution_config") or {}
+        new_cfg = patch.get("execution_config") or {}
+        ledger["relax_budget"] = {
+            "per_scope": [old_cfg.get("repair_max_per_scope"),
+                          new_cfg.get("repair_max_per_scope")],
+            "total": [old_cfg.get("repair_max_total"),
+                      new_cfg.get("repair_max_total")],
+        }
     if dry_run:
         ledger["applied"] = False
         return ledger
@@ -304,6 +361,24 @@ def recover(self_dir: str, *, action: str, approved_by: str,
     ledger["after_checkpoint_id"] = new_cfg["configurable"].get("checkpoint_id")
     ledger["next"] = list(app.get_state(new_cfg).next or [])
     ledger["applied"] = True
+
+    # WP-1：磁盘镜像同步重写（Phase 0 冻结时的同一原子写与序列化格式）。
+    # 放在 checkpoint 已生效之后，保持既有"先备份后生效"的顺序语义；镜像
+    # 缺失不凭空物化（契约可能只存在于检查点通道——Phase 0 未落盘的窗口），
+    # 写失败只记台账——恢复本身已成功，不能让镜像 IO 把已生效的恢复变成
+    # 无台账的半途异常。
+    new_contract = patch.get("intent_contract")
+    if isinstance(new_contract, dict):
+        mirror = os.path.join(self_dir, CONTRACT_REL)
+        try:
+            if os.path.isfile(mirror):
+                _atomic_write_json(mirror, new_contract)
+                ledger["contract_mirror"] = mirror
+            else:
+                ledger["contract_mirror"] = (
+                    "missing（%s 不存在，跳过镜像同步）" % CONTRACT_REL)
+        except OSError as exc:
+            ledger["contract_mirror_error"] = "镜像同步失败: %s" % exc
 
     out_dir = os.path.join(self_dir, ".pd", "recoveries")
     os.makedirs(out_dir, exist_ok=True)

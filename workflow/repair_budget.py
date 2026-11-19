@@ -228,6 +228,59 @@ def limits_source(state: Dict[str, Any],
     return "profile"
 
 
+DEFAULT_ACCEPTANCE_ROUND_LIMIT = 3
+"""独立教学验收（T4）的最大轮次，缺省 3。
+
+原实现把 ``rounds > 3`` 写死在 delivery_nodes 里：验收结论只要还没 PASS，
+每轮 REVISE 就吃掉一轮，而一轮内容返修必然走 repair → T2 审读 → T4 复审，
+四个切片级联返修时 3 轮根本不够用（真实运行：sec0 单独就要修 5 次，等它 PASS
+时 sec2/sec4 的额度已经烧光，流水线在「结论持续 REVISE」处熔断）。
+轮次上限是执行策略问题、不是内容问题，必须具备显式放行通道：
+
+    优先级 ops_override > frozen execution_config > state > config.yaml > 默认 3
+    键名统一为 acceptance_max_rounds（ops 文件里叫 acceptance_round_limit）
+"""
+
+
+def resolve_acceptance_round_limit(state: Dict[str, Any],
+                                   config: Optional[Dict[str, Any]] = None
+                                   ) -> Tuple[int, str]:
+    """(验收轮次上限, 生效来源)。来源串进 HALT 证据，便于排障时不靠猜。
+
+    合法值域：整数且 >= 1。0 或负数无意义（等于禁止验收），一律视为未设置；
+    字符串数字按 int 解析（config.yaml 手写常见），bool 一律忽略（``True``
+    不能悄悄变成 1）。
+    """
+    frozen = state.get("execution_config")
+    frozen = frozen if isinstance(frozen, dict) else {}
+    cfg = config if isinstance(config, dict) else {}
+
+    def _as_limit(value: Any) -> Optional[int]:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value if value >= 1 else None
+        if isinstance(value, str) and value.strip().isdigit():
+            n = int(value.strip())
+            return n if n >= 1 else None
+        return None
+
+    limit = DEFAULT_ACCEPTANCE_ROUND_LIMIT
+    source = "default"
+    for value, label in ((frozen.get("acceptance_max_rounds"), "frozen"),
+                         (state.get("acceptance_max_rounds"), "state"),
+                         (cfg.get("acceptance_max_rounds"), "config")):
+        parsed = _as_limit(value)
+        if parsed is not None:
+            limit, source = parsed, label
+            break
+    ops = load_ops_override(state.get("self_dir") or state.get("project_root"))
+    ops_limit = _as_limit(ops.get("acceptance_round_limit"))
+    if ops_limit is not None:
+        limit, source = ops_limit, "ops_override"
+    return limit, source
+
+
 def load_repair_overrides(self_dir: Optional[str]) -> Dict[str, Any]:
     """A5：从 ``self/config.yaml`` 读返修上限的运维覆盖（正式通道）。
 
@@ -271,7 +324,7 @@ def load_repair_overrides(self_dir: Optional[str]) -> Dict[str, Any]:
                 continue
             key, _, value = line.partition(":")
             data[key.strip()] = value.strip()
-    for key in ("repair_per_scope_limit", "repair_total_limit"):
+    for key in ("repair_per_scope_limit", "repair_total_limit", "acceptance_max_rounds"):
         raw = data.get(key)
         if raw is None:
             nested = data.get("agent_dispatch")
@@ -315,7 +368,7 @@ def load_ops_override(self_dir: Optional[str]) -> Dict[str, Any]:
         return out
     if not isinstance(data, dict):
         return out
-    for key in ("repair_per_scope_limit", "repair_total_limit"):
+    for key in ("repair_per_scope_limit", "repair_total_limit", "acceptance_round_limit"):
         raw = data.get(key)
         if key == "repair_total_limit" and raw is None and key in data:
             out[key] = None  # 显式 null = 解除全局上限

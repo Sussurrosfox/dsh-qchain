@@ -91,14 +91,35 @@ agent_timeout_seconds: 3600   # 单请求超时（秒；2026-11-15 起默认 360
 agent_max_retries: 2          # transient 故障重试次数（content/contract 类不重试）
 agent_allow_unattested: false # 扁平兜底逃生阀（等价 agent_dispatch.allow_unattested；映射块优先）
 
-# --- 内容返修预算（A5：正式运维通道）---
+# --- 内容返修预算（A5 运维通道；WP-14 优先级文档化）---
 # 每 scope（切片/文件）允许安排的内容返修轮数上限，以及全 run 全局累计上限。
-# 缺省按 execution_profile：legacy 每 scope 3 次、无全局上限；faithful_fast 每
-# scope 2 次、全 run 6 次。Phase 0 会把 repair_max_per_scope / repair_max_total
-# 冻结进执行契约（冻结值优先，改这里不覆盖已冻结的会话）。
-# 优先级：冻结 execution_config > state 显式覆盖 > 本配置 > profile 默认。
-# 放宽上限请改这两行，**不要**去二进制改 checkpoint 里的 repair_per_scope_limit
-# （msgpack 写 ASCII 会损坏状态、填字符串会崩 apply_writes）。
+# 【生效优先级链——从高到低，本文件只排第 ④ 层】
+#   ① ops_override  self/.pd/repair-ops-override.json（人签落盘；冻结契约之上
+#                   的唯一放宽通道，文件在场即覆盖一切下层）
+#   ② 冻结契约      Phase 0 冻结进 intent_contract 的 execution_config
+#                   （repair_max_per_scope / repair_max_total）
+#   ③ state 显式键  checkpoint 顶层 repair_per_scope_limit / repair_total_limit
+#                   （仅旧检查点/无冻结契约时才轮得到）
+#   ④ 本文件        下面的 repair_per_scope_limit / repair_total_limit
+#                   （扁平键或 agent_dispatch 子块，二者等价）
+#   ⑤ profile 默认  legacy 每 scope 3 次、无全局上限；faithful_fast 每 scope
+#                   2 次、全 run 6 次
+# 【重要】Phase 0 一旦冻结，本区块对**已冻结会话**不再生效：resume 时
+# assert_config_not_overriding 会因配置试图覆盖冻结值而显式拒绝
+# （EXECUTION_CONFIG_OVERRIDE_REJECTED / EXECUTION_PROFILE_OVERRIDE_REJECTED），
+# 改这里救不了运行中的 run——这些键只影响**尚未冻结**的新会话。
+# 冻结额度耗尽后想放宽，走两条正道（均需真人签名批准，严禁 Agent 自我豁免）：
+#   a. python scripts/pdstate.py <self> recover --action relax_budget \
+#        --approved-by <真人> --per-scope N --total M （直接改写冻结执行契约）
+#   b. 人工落盘 <self>/.pd/repair-ops-override.json（冻结之上的运维覆盖）：
+#        {"repair_per_scope_limit": N, "repair_total_limit": M,
+#         "approved_by": "<真人>", "reason": "...", "applied_at": "<ISO 时间>"}
+#      repair_total_limit 填 null = 显式解除全局上限；逐工作区隔离、当场生效。
+# 查询某会话当前实际生效的限额与来源（只读，不写文件、不要求 HALT）：
+#   python scripts/pdstate.py <self> contract --show
+#   （打印冻结契约全量 + digest + 生效限额 + limits_source + ops-override 在场性）
+# 【禁止】二进制改 checkpoint 里的 repair_per_scope_limit（msgpack 写 ASCII 会
+# 损坏状态、填字符串会崩 apply_writes）——上面的 a/b 就是官方通道。
 # repair_per_scope_limit: 12
 # repair_total_limit: 40
 # 也可写在 agent_dispatch 子块里（agent_dispatch.repair_per_scope_limit），等价。

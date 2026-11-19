@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-TOOL_VERSION = "1.3"
+TOOL_VERSION = "1.4"
 r"""
 check_dialogue.py — 对话层（sectiondialogue / exampledialogue）结构与泄露检查
 
@@ -56,6 +56,12 @@ check_dialogue.py — 对话层（sectiondialogue / exampledialogue）结构与�
      参数不算台词；以 ？/? 结尾的设问句不参与判定；sectiondialogue 只对
      含数学记号的答案做判定（纯文字答案是学科固有词汇）。完整悬置词表见
      _SUSPENSION_WORDS（14 个，运行时/文档/错误文案同源生成）。
+
+  WP-4 修复（v1.4）：
+  17. 「coverage-map.md 缺少本小节的 dialogue-hook 承接记录」单列机器码
+      DIALOGUE_HOOK_RECORD_MISSING（此前并入 DIALOGUE_OTHER，返修路由据此
+      派 sec*.tex 专员，但违规本体在 coverage-map.md，派发单白名单永远
+      写不了覆盖表）；消息文案与小节名 evidence 保持不变。
 
   未使用对话层的旧工程（无任何对话块）一律通过，行为完全不变。
 
@@ -934,11 +940,22 @@ def check(workdir):
     return problems, warnings, evidence
 
 
+#: WP-4（v1.4）：dialogue-hook 承接记录缺失的专属码——coverage-map.md 文件
+#: 在、记录行缺。违规本体在覆盖表（补一行含 dialogue-hook 与小节名的记录），
+#: 路由目标必须是 coverage-map.md；旧版并入 DIALOGUE_OTHER 导致派 secN 返修、
+#: 派发单白名单写不了覆盖表而烧穿预算（docs/fix-plan-20261119.md WP-4）。
+DIALOGUE_HOOK_RECORD_MISSING = "DIALOGUE_HOOK_RECORD_MISSING"
+
 #: 问题消息 → 机器码。N0 起每个问题都带 code：路由层据此判断「修复动作是否落在
 #: sec*.tex 之内」。对话层结构问题绝大多数是内容问题，但引擎配置与覆盖表要分开。
 _PROBLEM_CODES = (
     (re.compile(r"config\.yaml 解析失败|工作目录不存在"), "DIALOGUE_CONFIG_ERROR"),
     (re.compile(r"缺少 coverage-map\.md"), "DIALOGUE_COVERAGE_MISSING"),
+    # WP-4：承接记录行缺失（文件本身存在）单列成码；与上一条「文件整体
+    # 缺失」的字面量方向相反（缺少 coverage-map.md / coverage-map.md 缺少），
+    # 互不误伤。
+    (re.compile(r"coverage-map\.md 缺少本小节的 dialogue-hook 承接记录"),
+     DIALOGUE_HOOK_RECORD_MISSING),
     (re.compile(r"已声明 .*off-(?:section|example)"), "DIALOGUE_OPTOUT_MISSING"),
 )
 

@@ -10,6 +10,12 @@ REC-05  abandon_dispatch 清掉 pending_dispatch 并回到门禁决策点
 REC-06  relax_budget 只在抬高时生效（不降低已冻结上限）
 REC-07  非 HALTED 状态拒绝恢复（避免动运行中的图）
 REC-08  build_halt_payload 给出的 how 命令可被 pdstate recover 认识
+REC-10  relax_budget 同步 intent_contract 通道（WP-1，2026-11-19 事故回归）：
+        digest 重算 / frozen_at 不动 / 磁盘镜像重写 / resolve_resume 放行；
+        旧检查点无契约通道或旧契约无执行块时跳过同步、不抛错；
+        旧坏 patch 留下的 checkpoint-契约漂移可用同一条命令解卡
+REC-11  abandon_dispatch 经 _pending_dispatch_id 归一 dict 形挂起单（WP-2）；
+        retry_gate 台账补记被丢弃的 dispatch_id（内存 + 磁盘皆可审计）
 
 用真实 SqliteSaver + 临时 sqlite；不启动完整流水线、不派 Agent。
 """
@@ -26,6 +32,8 @@ PLUGIN_ROOT = os.path.abspath(os.path.join(HERE, ".."))
 if PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, PLUGIN_ROOT)
 
+from workflow import contracts  # noqa: E402
+from workflow import execution_policy as ep  # noqa: E402
 from workflow import recovery as rec  # noqa: E402
 from workflow.checkpoints import SqliteSaver  # noqa: E402
 from workflow.graph import create_legacy_graph  # noqa: E402
@@ -222,6 +230,169 @@ class RecoveryTest(unittest.TestCase):
         with self.assertRaises(rec.RecoveryError):
             self._recover(action="abandon_dispatch", dispatch_id="dsp-1",
                           reason="必须是精确 id 匹配")
+
+    # -- REC-10（WP-1，2026-11-19 事故回归）-------------------------------
+    # 事故：relax 3/12 恢复成功（checkpoint 变 3/12），下一次 resume 却被
+    # [EXECUTION_CONTRACT_CONFLICT] 拒——_patch_for 只 patch execution_config，
+    # 没同步 intent_contract 通道；resume 侧 resolve_resume 逐键比对两边的
+    # execution_config，漂移必炸。
+    def _freeze_contract_state(self):
+        """复刻 Phase 0 冻结现场：state 顶层执行块 + 契约通道 + 磁盘镜像。"""
+        frozen = ep.build_frozen_metadata(
+            profile="legacy",
+            execution_config={"repair_max_per_scope": 2,
+                               "repair_max_total": 6},
+            content_policy="faithful")
+        contract = contracts.build_intent_contract(
+            user_spec={"main_title": "恢复测试", "content_policy": "faithful",
+                       "source_files": "a.tex"},
+            execution=frozen)
+        contracts._atomic_write_json(
+            os.path.join(self.self_dir, contracts.CONTRACT_REL), contract)
+        self._seed({
+            "execution_schema_version": frozen["execution_schema_version"],
+            "execution_profile": frozen["execution_profile"],
+            "graph_version": frozen["graph_version"],
+            "policy_digest": frozen["policy_digest"],
+            "execution_config": dict(frozen["execution_config"]),
+            "intent_contract": contract,
+        })
+        return frozen, contract
+
+    def test_relax_budget_syncs_intent_contract(self):
+        frozen, contract0 = self._freeze_contract_state()
+        led = self._recover(action="relax_budget",
+                            budgets={"per_scope": 3, "total": 12},
+                            reason="返修额度被非内容问题吃光（老师批准）")
+        self.assertTrue(led["applied"])
+        st = self._state()
+        # checkpoint 顶层与契约通道一致（都是 3/12）
+        self.assertEqual(st["execution_config"]["repair_max_per_scope"], 3)
+        self.assertEqual(st["execution_config"]["repair_max_total"], 12)
+        new_contract = st["intent_contract"]
+        self.assertEqual(
+            new_contract["execution_config"]["repair_max_per_scope"], 3)
+        self.assertEqual(
+            new_contract["execution_config"]["repair_max_total"], 12)
+        # digest 按冻结口径重算（排除 digest/frozen_at）；frozen_at 原样保留
+        self.assertEqual(
+            new_contract["digest"],
+            contracts.canonical_digest(
+                {k: v for k, v in new_contract.items()
+                 if k not in ("digest", "frozen_at")}))
+        self.assertEqual(new_contract["frozen_at"], contract0["frozen_at"])
+        # resume 侧比对（修复的直接验收）：放行，且生效值是 3/12
+        policy = ep.resolve_resume(st, st.get("intent_contract"))
+        self.assertEqual(policy["graph_version"], frozen["graph_version"])
+        self.assertEqual(
+            policy["frozen"]["execution_config"]["repair_max_per_scope"], 3)
+        self.assertEqual(
+            policy["frozen"]["execution_config"]["repair_max_total"], 12)
+        # 磁盘镜像同步重写（与冻结时同一序列化格式）
+        self.assertEqual(led["contract_mirror"],
+                         os.path.join(self.self_dir, contracts.CONTRACT_REL))
+        with open(led["contract_mirror"], encoding="utf-8") as f:
+            mirror = json.load(f)
+        self.assertEqual(mirror, new_contract)
+        # 台账补记新旧上限（内存 + 磁盘皆可审计）
+        self.assertEqual(led["relax_budget"],
+                         {"per_scope": [2, 3], "total": [6, 12]})
+        with open(led["ledger"], encoding="utf-8") as f:
+            on_disk = json.load(f)
+        self.assertEqual(on_disk["relax_budget"]["per_scope"], [2, 3])
+
+    def test_relax_budget_repairs_drift_left_by_old_broken_patch(self):
+        """事故现场救援：旧坏 patch 已把 checkpoint 抬到 3/12、契约还停在
+        2/6（resume 必拒）——重跑同一条 relax 命令必须把契约同步到生效值，
+        把卡死的 run 救回来。"""
+        frozen, contract0 = self._freeze_contract_state()
+        self.app.update_state(self.cfg, {"execution_config": {
+            **frozen["execution_config"],
+            "repair_max_per_scope": 3, "repair_max_total": 12}},
+            as_node="repair_await")
+        # 事故现场可复现：resume 比对确实会拒
+        with self.assertRaises(ep.ExecutionPolicyError) as ctx:
+            ep.resolve_resume(self._state(), self._state().get("intent_contract"))
+        self.assertIn("EXECUTION_CONTRACT_CONFLICT", str(ctx.exception))
+        # 同一命令重跑 → 契约同步到生效值，解卡
+        led = self._recover(action="relax_budget",
+                            budgets={"per_scope": 3, "total": 12},
+                            reason="重复同一次已批准的 relax，修复契约漂移")
+        self.assertTrue(led["applied"])
+        st = self._state()
+        self.assertEqual(
+            st["intent_contract"]["execution_config"]["repair_max_per_scope"], 3)
+        policy = ep.resolve_resume(st, st.get("intent_contract"))
+        self.assertEqual(
+            policy["frozen"]["execution_config"]["repair_max_total"], 12)
+
+    def test_relax_budget_without_contract_channel_stays_compatible(self):
+        """向后兼容：旧检查点没有 intent_contract 通道——跳过契约同步，不抛错。"""
+        led = self._recover(action="relax_budget",
+                            budgets={"per_scope": 3, "total": 12})
+        self.assertTrue(led["applied"])
+        st = self._state()
+        self.assertEqual(st["execution_config"]["repair_max_per_scope"], 3)
+        self.assertIsNone(st.get("intent_contract"))
+        self.assertNotIn("intent_contract", led["patch"])
+
+    def test_relax_budget_skips_legacy_contract_without_execution_block(self):
+        """向后兼容：C1 之前的旧契约形状（没有执行块）——不凭空补键、不抛错。"""
+        legacy = contracts.build_intent_contract(
+            user_spec={"main_title": "旧工程", "content_policy": "faithful",
+                       "source_files": "a.tex"})
+        self.assertNotIn("execution_config", legacy)
+        self._seed({"intent_contract": legacy})
+        led = self._recover(action="relax_budget",
+                            budgets={"per_scope": 3, "total": 12})
+        self.assertTrue(led["applied"])
+        st = self._state()
+        # 契约原样保留（digest 未变），没有补出执行块
+        self.assertEqual(st["intent_contract"]["digest"], legacy["digest"])
+        self.assertNotIn("execution_config", st["intent_contract"])
+
+    # -- REC-11（WP-2）：真实事故夹具（dsp-repair-sec2-6946f715d1 现场）------
+    REAL_PENDING = {
+        "dispatch_id": "dsp-repair-sec2-6946f715d1",
+        "stage": "REPAIR",
+        "role": "返修专员（repairer）",
+        "prompt_file": ".pd/agent-requests/dsp-repair-sec2-6946f715d1.json",
+        "artifacts": ["sec2.tex"],
+        "batch_id": "bat-sec2",
+    }
+
+    def test_abandon_dispatch_matches_real_dict_fixture(self):
+        self._seed({"pending_dispatch": dict(self.REAL_PENDING)})
+        led = self._recover(action="abandon_dispatch",
+                            dispatch_id="dsp-repair-sec2-6946f715d1",
+                            reason="sec2 返修误派：契约缺口不是内容问题")
+        self.assertTrue(led["applied"])
+        self.assertIsNone(self._state().get("pending_dispatch"))
+        self.assertEqual(self._state().get("stage"), "T3_CHECKS_PENDING")
+
+    def test_abandon_dispatch_refuses_unknown_id_on_real_fixture(self):
+        self._seed({"pending_dispatch": dict(self.REAL_PENDING)})
+        with self.assertRaises(rec.RecoveryError) as ctx:
+            self._recover(action="abandon_dispatch",
+                          dispatch_id="dsp-repair-sec2-DEAD")
+        self.assertIn("拒绝撤销别的单", str(ctx.exception))
+        # 状态没被动
+        self.assertEqual(
+            self._state()["pending_dispatch"]["dispatch_id"],
+            "dsp-repair-sec2-6946f715d1")
+
+    def test_retry_gate_ledger_records_dropped_dispatch_id(self):
+        self._seed({"pending_dispatch": dict(self.REAL_PENDING)})
+        led = self._recover(action="retry_gate", reason="外部缓存已清，重跑门禁")
+        self.assertTrue(led["applied"])
+        # 内存台账与磁盘台账都可审计
+        self.assertEqual(led["dropped_dispatch_id"],
+                         "dsp-repair-sec2-6946f715d1")
+        with open(led["ledger"], encoding="utf-8") as f:
+            on_disk = json.load(f)
+        self.assertEqual(on_disk["dropped_dispatch_id"],
+                         "dsp-repair-sec2-6946f715d1")
+        self.assertIsNone(self._state().get("pending_dispatch"))
 
 
 if __name__ == "__main__":

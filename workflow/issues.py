@@ -141,6 +141,9 @@ CODE_ROUTES: Dict[str, Route] = {
     # --- 对话层（check_dialogue）：主体是内容，配置/覆盖表分离出来 ---
     "DIALOGUE_CONFIG_ERROR": Route("dialogue_config", "environment", ENV_TARGET),
     "DIALOGUE_COVERAGE_MISSING": Route("dialogue_coverage", "agent", _COV),
+    # WP-4：hook 承接记录行缺失（覆盖表文件在、记录缺）→ 只改覆盖表；
+    # 绝不派 secN 返修专员——派发单白名单写不了 coverage-map.md，预算白烧。
+    "DIALOGUE_HOOK_RECORD_MISSING": Route("dialogue_hook_record", "agent", _COV),
     "DIALOGUE_OPTOUT_MISSING": Route("dialogue_optout", "agent", SECTION),
     "DIALOGUE_STRUCTURE": Route("dialogue_section", "agent", SECTION),
     # 兜底码：对话层结构问题一律落在 sec*.tex 内（仍需定位成功）
@@ -456,6 +459,14 @@ def normalize_issue(raw: Any, *, gate: str = "", scope: str = "",
     severity = _severity(raw_sev, default_severity)
     code = str(raw_d.get("code") or "")
     message = str(raw_d.get("message") or raw_d.get("detail") or "")
+    # WP-4 版本期防御（v1.4 报告全面替换后可移除）：旧版（≤v1.3）
+    # check_dialogue 报告把「coverage-map.md 缺少本小节的 dialogue-hook
+    # 承接记录」归入 DIALOGUE_OTHER，其修复动作落在 coverage-map.md 而非
+    # sec*.tex——按旧码路由会派 secN 返修专员，派发单白名单永远写不了
+    # 覆盖表，sec 预算白烧后 HALT。DIALOGUE_OTHER 仅由
+    # check_dialogue.problem_code 产出；原始码保留在 evidence.raw。
+    if code == "DIALOGUE_OTHER" and "coverage-map.md" in message:
+        code = "DIALOGUE_HOOK_RECORD_MISSING"
     category_in = str(raw_d.get("category") or "")
     qid = str(raw_d.get("qid") or "")
     art = str(raw_d.get("artifact") or raw_d.get("file") or artifact or "")

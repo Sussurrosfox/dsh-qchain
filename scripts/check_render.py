@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-TOOL_VERSION = "1.4"
+TOOL_VERSION = "1.5"
 r"""
 check_render.py — 渲染质量门禁（防“乱码 / 选项空白”复发，qchain 专用）
 
@@ -43,6 +43,17 @@ check_render.py — 渲染质量门禁（防“乱码 / 选项空白”复发，
      （未识别）），阈值不变但报告可操作
   P2 不可见字形：PDF 抽取文本不得含 U+FFFD / U+FFFF
   P3 空选项组：PDF 文本不得出现空的 （） 对
+
+v1.5（2026-11，WP-3）：报告顶层新增 section_deltas 逐节差分台账
+  （既有字段全部保持不变，纯增量）：
+      [{section, slots_tex, slots_html, options_tex, options_html}]
+  tex 侧按 tex2cards.sec_inputs 逐节计 \fillin/选项；html 侧按
+  qc-slot 的 data-slot 前缀归因槽位、按相邻槽位区间归因按钮，取
+  已读各版本的最小值（任一版本丢槽即指向该节）；无可归因版本时
+  html 侧为 null。渲染失败定位器据此返回首个非零差分节——取代
+  “按宏名扫 sec*.tex”的兜底（\fillin 是原生宏、每节都有，该兜底
+  永远误报 sec0，见 build_nodes._extract_render_target_sec 的
+  GR.5 事故复盘）。
 
 用法: python check_render.py [工作目录] [--json PATH]
 退出码: 0=通过, 1=发现问题, 2=缺少输入。
@@ -181,6 +192,10 @@ RESIDUAL = ("\\qrawhtml", "\\qmathlit", "\\begin{tabular}", "\\hline",
             "\\usetikzlibrary", "\\arrow[")
 # H7：HTML 渲染出的槽位 span（每张学生/教师卡每槽位恰一个）
 RE_SLOT_SPAN = re.compile(r'class="qc-slot"')
+# v1.5：带 data-slot 的槽位开标签（data-slot = "节名-卡号-s槽号"，
+# 供 section_deltas 逐节归因；坏 \fillin 的 qc-slot-broken 无 data-slot，
+# 不参与归因也不计入 H7b）
+RE_SLOT_SPAN_ID = re.compile(r'class="qc-slot" data-slot="([^"]+)"')
 
 
 def read(path):
@@ -223,7 +238,11 @@ def scan_optional(text, pos):
 
 
 def collect_sec_fillin(workdir):
-    r"""从内容切片汇总 \fillin 的可选参数（答案 + 选项）。
+    r"""从内容切片汇总 \fillin 的可选参数（答案 + 选项）+ 逐节计数。
+
+    返回 (ans_all, opt_all, n, per_sec)：per_sec 按切片清单顺序登记
+    每节的 {"slots": \fillin 数, "options": 选项数}（0 槽也登记，供
+    v1.5 section_deltas 差分台账用；读不到的节不登记）。
 
     切片清单与注释口径与牌组构建方 tex2cards 完全一致：
     * 文件列表 = tex2cards.sec_inputs（main.tex \input 顺序；无 main.tex
@@ -241,24 +260,88 @@ def collect_sec_fillin(workdir):
       RENDER_OPTION_LOST 假报。
     """
     ans_all, opt_all, n = [], [], 0
+    per_sec = {}
     if not (_HAVE_TEX2CARDS and _HAVE_NUMBERING):
-        return ans_all, opt_all, n
+        return ans_all, opt_all, n, per_sec
     for name in tex2cards.sec_inputs(workdir):
         raw = read(os.path.join(workdir, name))
         if raw is None:
             continue
+        sec = os.path.splitext(name)[0]
+        n_sec = 0
+        m_sec = 0
         text = "\n".join(tex2cards.mask_comments(raw.splitlines()))
         for m in RE_FILLIN.finditer(text):
             ans, _w, opts, _k = scan_optional(text, m.end())
             n += 1
+            n_sec += 1
             if ans:
                 ans_all.append(ans)
             if opts:
                 # 与 tex2cards._convert_fillin 同口径：顶层 / 切分，
                 # \frac{1}{2}、$...$ 内的斜杠不是选项分隔；空项保留
-                opt_all.extend(
-                    o.strip() for o in check_numbering.split_options(opts, "/"))
-    return ans_all, opt_all, n
+                opts_list = [o.strip() for o in
+                             check_numbering.split_options(opts, "/")]
+                opt_all.extend(opts_list)
+                m_sec += len(opts_list)
+        per_sec[sec] = {"slots": n_sec, "options": m_sec}
+    return ans_all, opt_all, n, per_sec
+
+
+def html_sec_slot_counts(html, sec_names):
+    r"""按节归因 HTML 槽位/选项按钮计数（section_deltas 的 html 侧）。
+
+    tex2cards 渲染的槽位开标签形如
+        <span class="qc-slot" data-slot="sec1-01-s1">
+    data-slot 前缀即卡片所属节（对已知节名做最长前缀匹配，sec1 与
+    sec10 互不误抢）；选项按钮按“本槽位开标签 → 下一槽位开标签”
+    区间归因（按钮组渲染在槽位 span 内部，末槽位区间延伸到文末）。
+
+    返回 (per_sec, unattributed)：per_sec 为 {节: {"slots","options"}}；
+    unattributed 非零说明有槽位/按钮对不上已知节（手写或旧版 HTML、
+    坏 \fillin 槽等），本版本计数不可信，调用方应弃用而非拿它凑差分。
+    """
+    per_sec = {sec: {"slots": 0, "options": 0} for sec in sec_names}
+    unattributed = 0
+    spans = [(m.start(), m.end(), m.group(1))
+             for m in RE_SLOT_SPAN_ID.finditer(html)]
+    for idx, (start, end, slot_id) in enumerate(spans):
+        owner = None
+        for sec in sorted(sec_names, key=len, reverse=True):
+            if slot_id.startswith(sec + "-"):
+                owner = sec
+                break
+        region_end = spans[idx + 1][0] if idx + 1 < len(spans) else len(html)
+        n_btn = len(RE_BUTTON.findall(html, end, region_end))
+        if owner is None:
+            unattributed += 1 + n_btn
+            continue
+        per_sec[owner]["slots"] += 1
+        per_sec[owner]["options"] += n_btn
+    return per_sec, unattributed
+
+
+def build_section_deltas(tex_by_sec, html_secs):
+    r"""汇总 section_deltas 逐节差分台账（tex vs html 槽位/选项计数）。
+
+    html 侧取已读且可归因各版本的最小值——学生/教师两版同源渲染，
+    任一版本丢槽即视为该节差分（定位器要的是“哪里丢了”，不是
+    “哪版丢了”）；无可信版本时 html 侧为 None（不可比，定位器跳过）。
+    条目键序：section, slots_tex, slots_html, options_tex, options_html。
+    """
+    usable = [c for c in html_secs.values() if c]
+    out = []
+    for sec, tex in tex_by_sec.items():
+        entry = {"section": sec,
+                 "slots_tex": tex.get("slots", 0),
+                 "slots_html": None,
+                 "options_tex": tex.get("options", 0),
+                 "options_html": None}
+        if usable:
+            entry["slots_html"] = min(c[sec]["slots"] for c in usable)
+            entry["options_html"] = min(c[sec]["options"] for c in usable)
+        out.append(entry)
+    return out
 
 
 def cards_slot_stats(workdir):
@@ -325,7 +408,7 @@ def main(argv=None):
     notes = []         # 说明性跳过（不影响判定，仅留痕）
     evidence_blob = {"format": fmt}
 
-    ans_sec, opts_sec, n_fillin = collect_sec_fillin(workdir)
+    ans_sec, opts_sec, n_fillin, fillin_by_sec = collect_sec_fillin(workdir)
     # M7：答案与选项分开建账。渲染设计中二者去向不同——
     #   * 选项按钮：学生/教师两版 HTML 都渲染（tex2cards：学生版可见形态
     #     = 下划线空位 + 选项按钮组），须逐版本守恒；
@@ -365,6 +448,9 @@ def main(argv=None):
     html_cjk_buttons = {}
     html_buttons_total = 0
     math_fragments_all = []
+    # v1.5：section_deltas 的 html 侧输入——version → {节: 槽/钮计数}
+    # 或 None（本版本归因不可信，弃用）
+    html_secs = {}
     for version in ("student", "teacher"):
         p = os.path.join(workdir, version + ".html")
         html = read(p)
@@ -373,6 +459,17 @@ def main(argv=None):
                 problems.append("缺少 %s.html" % version)
             continue
         name = version + ".html"
+
+        # v1.5：逐节槽位/按钮归因（section_deltas 的 html 侧输入）
+        if fillin_by_sec:
+            sec_counts, unattr = html_sec_slot_counts(
+                html, list(fillin_by_sec))
+            if unattr or not any(c["slots"] for c in sec_counts.values()):
+                # 槽位对不上已知节（手写/旧版渲染/坏槽）或整版无槽位：
+                # 宁缺勿假，本版本不进差分台账
+                html_secs[version] = None
+            else:
+                html_secs[version] = sec_counts
 
         # H1 双重转义（只查可见正文，head 内联样式不含实体）
         body = html.split("</head>", 1)[-1]
@@ -457,6 +554,10 @@ def main(argv=None):
                 problems.append("%s: 引用图片资产缺失 %s" % (name, src))
 
     evidence_blob["html_option_buttons"] = html_buttons_total
+
+    # v1.5：逐节差分台账（tex/html 槽位与选项计数对照，报告顶层
+    # section_deltas；供渲染失败定位器结构化定位）
+    section_deltas = build_section_deltas(fillin_by_sec, html_secs)
 
     # ---------------- H3b 严格数学校验（真实 KaTeX，一次批量） ----------------
     # 两版 HTML 的全部 qc-math 一次送入随包 KaTeX（throwOnError=true、
@@ -631,6 +732,7 @@ def main(argv=None):
                   v: evidence.sha256_file(os.path.join(workdir,
                                                        v + ".html"))
                   for v in ("student", "teacher")},
+              "section_deltas": section_deltas,
               "status": "pass", "issues": [], "evidence": evidence_blob}
 
     for p in problems:

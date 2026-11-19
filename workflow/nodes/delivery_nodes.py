@@ -9,6 +9,7 @@ import sys
 from typing import Dict, Any, List
 from ..state import ShrinkCoursewareState, GateReport
 from ..adapters.script_runner import ScriptRunner
+from .. import repair_budget
 
 _SCRIPTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "scripts"))
 if _SCRIPTS_DIR not in sys.path:
@@ -51,6 +52,14 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
     self_dir = state.get("self_dir") or state.get("project_root", ".")
     history = list(state.get("history", []))
     report_path = os.path.join(self_dir, ".pd", "acceptance", "chapter.json")
+
+    # 验收轮次上限（原实现写死 3）：显式放行通道见
+    # workflow/repair_budget.resolve_acceptance_round_limit ——
+    # 一轮内容返修必然走 repair → T2 审读 → T4 复审，切片级联返修时 3 轮不够用。
+    round_limit, round_limit_source = repair_budget.resolve_acceptance_round_limit(
+        dict(state, self_dir=self_dir),
+        repair_budget.load_repair_overrides(self_dir),
+    )
 
     # 当前证据基线：内容摘要 + 按 output_format 对应存在的学生版产物哈希
     fmt = state.get("output_format") or (state.get("user_spec") or {}).get("output_format") or "both"
@@ -125,14 +134,20 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
     def _redispatch(reason_label: str) -> Dict[str, Any]:
         """重新派发独立教学验收（带轮次熔断，防死循环）。"""
         rounds = state.get("acceptance_rounds", 0) + 1
-        if rounds > 3:
-            history.append(f"T4: 验收证据{reason_label}，重新派发轮次超限（{rounds} > 3），熔断停止")
+        if rounds > round_limit:
+            history.append(
+                f"T4: 验收证据{reason_label}，重新派发轮次超限（{rounds} > {round_limit}，"
+                f"上限来源 {round_limit_source}），熔断停止"
+            )
             return {
                 "acceptance_gate": gate,
                 "acceptance_rounds": rounds,
                 "stage": "HALTED",
                 "routing_action": "HALT",
-                "error_message": f"独立教学验收证据{reason_label}且重新派发超限",
+                "error_message": (
+                    f"独立教学验收证据{reason_label}且重新派发超限"
+                    f"（上限 {round_limit}，来源 {round_limit_source}）"
+                ),
                 "history": history
             }
         history.append(
@@ -157,14 +172,20 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
     if not passed:
         # REVISE：验收专员要求修改 —— 同样消耗验收轮次（修复 REVISE 无限循环）
         rounds = state.get("acceptance_rounds", 0) + 1
-        if rounds > 3:
-            history.append(f"T4: 验收结论持续为 {conclusion}，轮次超限（{rounds} > 3），熔断停止")
+        if rounds > round_limit:
+            history.append(
+                f"T4: 验收结论持续为 {conclusion}，轮次超限（{rounds} > {round_limit}，"
+                f"上限来源 {round_limit_source}），熔断停止"
+            )
             return {
                 "acceptance_gate": gate,
                 "acceptance_rounds": rounds,
                 "stage": "HALTED",
                 "routing_action": "HALT",
-                "error_message": f"独立教学验收结论持续为 {conclusion} 且轮次超限",
+                "error_message": (
+                    f"独立教学验收结论持续为 {conclusion} 且轮次超限"
+                    f"（上限 {round_limit}，来源 {round_limit_source}）"
+                ),
                 "history": history
             }
         target_sec = None
