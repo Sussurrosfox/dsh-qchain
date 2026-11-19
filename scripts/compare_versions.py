@@ -250,6 +250,152 @@ def option_sequences(raw_text):
     return seqs
 
 
+def option_skeletons(raw_text):
+    r"""每道 \fillin 选项组的“字形骨架集合”，供选项区容错掩蔽用。
+
+    事故复盘：选项掩蔽原先只按 `甲/乙/丙` 与 `（甲/乙/丙）` 的字面串整段
+    replace。但 PDF 里数学选项会被渲染成真字形（`$W\ne\varnothing$` →
+    `W≠∅`），而 normalize_answer 会把 `\ne\varnothing` 整段剥掉只剩 `W`，
+    字面串因此永远匹配不上 → 选项区没被掩掉 → 选项里本来就印着的正确
+    答案被判“疑似泄露”（3.1.1 学案 CMP-03c06c3d116d / CMP-c250671ef8ec
+    两例即此，属假阳性，逼得人工复核）。
+
+    这里改用“字形骨架”判等：只保留中日韩字与字母数字，逐项比对整组。
+    C2 红线不放宽——仍然只抹**整个选项区**（成对的圆/全角括号 + 斜杠分隔
+    且逐项对得上），绝不单独抹本空的正确选项文本。
+    """
+    out = []
+    for _ans_raw, _w, opts_raw in extract_fillin_entries(raw_text):
+        if not opts_raw:
+            continue
+        items = [re.sub(r"\s+", "", normalize_answer(x))
+                 for x in check_numbering.split_options(opts_raw, "/") if x.strip()]
+        if len(items) < 2:
+            continue
+        out.append(frozenset(_skeleton(normalize_answer(x)) for x in items))
+    return out
+
+
+def _skeleton(text):
+    r"""去掉空白与一切非「字/字母/数字」字符，得到渲染无关的字形骨架。"""
+    return re.sub(r"[^0-9A-Za-z\u3400-\u4dbf\u4e00-\u9fff]", "", text or "")
+
+
+def _group_hits(parts, items):
+    r"""整组选项与括号内分项的字形骨架匹配计数（容错：分项内混入排版噪声）。"""
+    hits = 0
+    for it in items:
+        if not it:
+            continue
+        for p in parts:
+            if p == it or (len(it) >= 2 and it in p):
+                hits += 1
+                break
+    return hits
+
+
+RE_OPTION_GROUP = re.compile(r"[（(]([^（）()]{1,300})[）)]")
+
+
+def mask_option_groups(text, skeleton_sets):
+    r"""把学生版成品文本里的**整个选项区**抹成空（按字形骨架容错匹配）。"""
+    if not skeleton_sets:
+        return text
+    sets = [s for s in skeleton_sets if s]
+    spans = []
+    for m in RE_OPTION_GROUP.finditer(text):
+        inner = m.group(1)
+        parts = [_skeleton(p) for p in re.split(r"[/／]", inner)]
+        if len(parts) < 2:
+            continue
+        group = frozenset(p for p in parts if p)
+        if any(group == s for s in sets):
+            spans.append((m.start(), m.end()))
+            continue
+        # 容错：排版把后文并进了最后一个分项时，只要整组选项骨架都能在
+        # 分项里找到（子串也算），仍认定是同一组选项区。
+        for s in sets:
+            if len(parts) >= len(s) and _group_hits(parts, s) == len(s):
+                spans.append((m.start(), m.end()))
+                break
+    if not spans:
+        return text
+    out, last = [], 0
+    for a, b in spans:
+        if a < last:
+            continue
+        out.append(text[last:a])
+        last = b
+    out.append(text[last:])
+    return "".join(out)
+
+
+def option_groups(raw_text):
+    r"""[(答案骨架, 整组选项骨架集合)]：判断“命中是否落在选项区内”的依据。
+
+    为什么不能只靠字面串掩蔽：PDF 排版会把选项组与后文段落交错
+    （实测 `（对加法和数乘封闭/非空/3.先算两个具体向量组的表出…Wi⊂W）`），
+    整组字面串永远对不上，掩蔽必然失效。这里改用**结构证据**：
+    命中位置若处在一对圆（全角）括号内，且该括号内以斜杠分隔、并且
+    至少有两个分项与同一个 \\fillin 的选项骨架对上（答案 + 至少一个干扰项），
+    就认定为“印在选项组里”——选项组本来就整组印在学生版上，属设计可见。
+    """
+    out = []
+    for ans_raw, _w, opts_raw in extract_fillin_entries(raw_text):
+        if not opts_raw:
+            continue
+        # 选项也必须先过 normalize_answer 再取骨架：直接对原文取骨架会把
+        # `\bm`/`\varnothing` 当成字母留下来（→ “含bm0”），与渲染文本
+        # 永远对不上，掩蔽再次失效。
+        items = frozenset(
+            _skeleton(normalize_answer(x))
+            for x in check_numbering.split_options(opts_raw, "/")
+            if _skeleton(normalize_answer(x)))
+        if len(items) < 2:
+            continue
+        out.append((_skeleton(normalize_answer(ans_raw or "")), items))
+    return out
+
+
+def inside_option_group(flat_text, idx, hit_norm, groups):
+    r"""命中 idx 是否落在「同一道填空的选项组」括号内（结构证据，非字面串）。"""
+    hit_skel = _skeleton(hit_norm)
+    if not hit_skel or idx < 0 or idx >= len(flat_text):
+        return False
+    # 1) 向左找最近的未闭合圆/全角括号
+    depth_start = -1
+    for k in range(idx - 1, max(-1, idx - 400), -1):
+        ch = flat_text[k]
+        if ch in ")）":
+            return False
+        if ch in "(（":
+            depth_start = k
+            break
+    if depth_start < 0:
+        return False
+    # 2) 向右找对应的闭合括号（同样不允许跨越别的闭合）
+    end = -1
+    for k in range(idx + 1, min(len(flat_text), idx + 400)):
+        ch = flat_text[k]
+        if ch in "(（":
+            return False
+        if ch in ")）":
+            end = k
+            break
+    if end < 0:
+        return False
+    parts = [_skeleton(p) for p in re.split(r"[/／]", flat_text[depth_start + 1:end])]
+    parts = [p for p in parts if p]
+    if len(parts) < 2:
+        return False
+    for ans_skel, items in groups:
+        if not ans_skel or ans_skel != hit_skel:
+            continue
+        if _group_hits(parts, items) >= 2:
+            return True
+    return False
+
+
 def prose_index(raw_text):
     """A23：题面自身文本的归一化索引（剔除 \\fillin 的答案位与选项位之后）。
 
@@ -403,6 +549,7 @@ def compare_pdf_version(workdir, args, report, src_texts, raw_texts, forbid):
         # --strict-answers 下升级为 review 待复核，绝不不留痕迹。
         seen_short, short_answers = set(), []
         opt_seqs = set()
+        opt_sets, opt_groups = [], []
         prose = {}
         for fname in src_texts:
             for raw, qid in locate_fillin_answers(raw_texts[fname]):
@@ -416,9 +563,14 @@ def compare_pdf_version(workdir, args, report, src_texts, raw_texts, forbid):
                     seen.add(norm)
                     answers.append((raw.strip(), norm, qid, fname))
             opt_seqs.update(option_sequences(raw_texts[fname]))
+            opt_sets.extend(option_skeletons(raw_texts[fname]))
+            opt_groups.extend(option_groups(raw_texts[fname]))
             prose[fname] = prose_index(raw_texts[fname])
 
+        # 先做整组结构掩蔽、再抹单项：顺序反了会先把干扰项抹掉，
+        # 剩下的残组永远对不上整组骨架（3.1.1 学案假阳性的直接成因）。
         pages = [re.sub(r"\s+", "", p) for p in stu_pages]
+        pages = [mask_option_groups(p, opt_sets) for p in pages]
         for seq in sorted(opt_seqs, key=len, reverse=True):
             pages = [p.replace(seq, "") for p in pages]
 
@@ -440,12 +592,24 @@ def compare_pdf_version(workdir, args, report, src_texts, raw_texts, forbid):
                 # A23：答案串在本节题面自身文本里（剔除答案位之后）→ 题干固有
                 # 措辞，双版都有，不算跨版本泄露；--strict-answers 仍升级。
                 inherent = norm in (prose.get(fname) or "")
+                # A25：命中落在同一道填空的选项组括号内（结构证据）→ 选项本就
+                # 整组印在学生版，属设计可见，不是跨版本泄露。
+                in_options = inside_option_group(pages[pno - 1], 
+                                                 pages[pno - 1].find(norm),
+                                                 norm, opt_groups)
                 if inherent:
                     severity = "review" if args.strict_answers else "info"
                     kind = "pdf-fillin-inherent"
                     msg = ("答案 “%s” 出现在学生版 PDF 第 %d 页，"
                            "但该串同时存在于本题题面/知识卡自身文本"
                            "（双版一致，属题目固有措辞，非跨版本泄露）: …%s…"
+                           % (raw[:30], pno, ctx[:40]))
+                elif in_options:
+                    severity = "review" if args.strict_answers else "info"
+                    kind = "pdf-fillin-option-region"
+                    msg = ("答案 “%s” 出现在学生版 PDF 第 %d 页的选项组括号内"
+                           "（该空的选项既然整组印在学生版上，正确项本就在可见"
+                           "选项里，属选择题化填空的设计形态，非跨版本泄露）: …%s…"
                            % (raw[:30], pno, ctx[:40]))
                 else:
                     severity = "review"
@@ -551,6 +715,7 @@ def compare_html_version(workdir, args, report, src_texts, raw_texts, forbid):
         # --strict-answers 下升级为 review 待复核，绝不不留痕迹。
         seen_short, short_answers = set(), []
         opt_seqs = set()
+        opt_sets, opt_groups = [], []
         prose = {}
         for fname in src_texts:
             for raw, qid in locate_fillin_answers(raw_texts[fname]):
@@ -564,9 +729,12 @@ def compare_html_version(workdir, args, report, src_texts, raw_texts, forbid):
                     seen.add(norm)
                     answers.append((raw.strip(), norm, qid, fname))
             opt_seqs.update(option_sequences(raw_texts[fname]))
+            opt_sets.extend(option_skeletons(raw_texts[fname]))
+            opt_groups.extend(option_groups(raw_texts[fname]))
             prose[fname] = prose_index(raw_texts[fname])
 
         pages = [re.sub(r"\s+", "", p) for p in scan_pages]
+        pages = [mask_option_groups(p, opt_sets) for p in pages]
         for seq in sorted(opt_seqs, key=len, reverse=True):
             pages = [p.replace(seq, "") for p in pages]
 
@@ -588,12 +756,22 @@ def compare_html_version(workdir, args, report, src_texts, raw_texts, forbid):
                 # A23：答案串在本节题面自身文本里（剔除答案位之后）→ 题干固有
                 # 措辞，双版都有，不算跨版本泄露；--strict-answers 仍升级。
                 inherent = norm in (prose.get(fname) or "")
+                in_options = inside_option_group(pages[pno - 1],
+                                                 pages[pno - 1].find(norm),
+                                                 norm, opt_groups)
                 if inherent:
                     severity = "review" if args.strict_answers else "info"
                     kind = "html-fillin-inherent"
                     msg = ("答案 “%s” 出现在学生版 HTML 第 %d 个卡片页，"
                            "但该串同时存在于本题题面/知识卡自身文本"
                            "（双版一致，属题目固有措辞，非跨版本泄露）: …%s…"
+                           % (raw[:30], pno, ctx[:40]))
+                elif in_options:
+                    severity = "review" if args.strict_answers else "info"
+                    kind = "html-fillin-option-region"
+                    msg = ("答案 “%s” 出现在学生版 HTML 第 %d 个卡片页的选项"
+                           "区域内（选项整组印在学生版，属选择题化填空的设计"
+                           "形态，非跨版本泄露）: …%s…"
                            % (raw[:30], pno, ctx[:40]))
                 else:
                     severity = "review"
