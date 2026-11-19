@@ -269,9 +269,14 @@ function statSafe(fs, p) {
   try { return fs.statSync(p); } catch (_) { return null; }
 }
 
+/** 逗号/分号/换行分隔的路径串 → 去空列表（与 workflow/contracts._split_list 口径一致）。 */
+function splitListString(s) {
+  return String(s).split(/[,;，；\r\n]+/).map((x) => x.trim()).filter(Boolean);
+}
+
 function toList(v) {
-  if (Array.isArray(v)) return v.filter((x) => typeof x === 'string' && x.trim());
-  if (typeof v === 'string' && v.trim()) return [v];
+  if (Array.isArray(v)) return v.flatMap((x) => (typeof x === 'string' ? splitListString(x) : []));
+  if (typeof v === 'string') return splitListString(v);
   return [];
 }
 
@@ -510,7 +515,14 @@ export function buildDispatchPrompt(request, envIn) {
     || DEFAULTS.promptProfile).toLowerCase();
   const promptProfile = PROMPT_PROFILES.includes(rawProfile) ? rawProfile : DEFAULTS.promptProfile;
   const layered = promptProfile === 'layered';
-  const mapCharLimit = layered ? Math.min(maxMapChars, DEFAULTS.layeredMapChars) : maxMapChars;
+  // 规划类角色（T1 依赖/覆盖拓扑）按设计需要"整张映射表"的拓扑关系，而
+  // planning 没有 scope 键可过滤：一旦映射表超过分层档的 12000 字符上限，
+  // selectMapRows 只能抛 MAP_TOO_LARGE，规划专员永远起不来（生产实证：
+  // 137 单元的 source-map 约 21.8K，T1_DEPENDENCY 直接 prompt_error）。
+  // 故规划角色豁免分层上限，仍受 maxMapChars（40000）与整体 maxPromptChars 约束。
+  const mapCharLimit = (layered && role !== 'planning')
+    ? Math.min(maxMapChars, DEFAULTS.layeredMapChars)
+    : maxMapChars;
   // 附录层：只登记路径 + 尺寸，供子 Agent 按需只读（而不是把正文塞进提示词）
   const appendix = [];
   const noteAppendix = (rel, chars, why) => {

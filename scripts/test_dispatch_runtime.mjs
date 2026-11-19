@@ -188,6 +188,36 @@ test('PROMPT-02 声明了但读不到的来源 → SOURCE_UNREADABLE（不静默
   } finally { rmrf(root); }
 });
 
+test('PROMPT-02b 逗号分隔的 source_files（多文件原材料）→ 逐个读取，不判 SOURCE_UNREADABLE', () => {
+  // 生产实证（3.1.1 run #2）：Phase 0 契约把 \input 展开后的多文件写成
+  // "逗号分隔串"（DEFAULT_SPEC 声明的形态），派发器却整串当单一路径 stat
+  // → 全部来源被判不可读，T1_DEPENDENCY 直接 prompt_error。契约与派发器
+  // 必须同一口径切分。
+  const { root, selfDir } = mkProject('src-multi');
+  try {
+    const main = path.join(root, 'main.tex');
+    w(main, 'MAIN-BODY \\input{sections/01}\n');
+    w(path.join(root, 'sections', '01.tex'), 'SEC-ONE-BODY\n');
+    w(path.join(root, 'sections', '02.tex'), 'SEC-TWO-BODY\n');
+    // 相对条目按 project_root（selfDir 的父目录）解析
+    const csv = [main, 'sections/01.tex', 'sections/02.tex'].join(',');
+    const { prompt } = RT.buildDispatchPrompt({
+      dispatch_id: 'dm', stage: 'T1_DEPENDENCY', role: 'r', prompt_file: 'research_prompt.md',
+      artifacts: ['dependency-map.md'], instruction: 'x',
+      context: { user_spec: { source_files: csv } },
+    }, { selfDir, engineRoot: ROOT });
+    assert.ok(prompt.includes('MAIN-BODY'), '主文件内嵌');
+    assert.ok(prompt.includes('SEC-ONE-BODY') && prompt.includes('SEC-TWO-BODY'), '两个 \\input 子文件内嵌');
+    // 数组元素里夹带分隔串也要切开；中文逗号/分号/换行同权
+    const viaArray = RT.collectSources({
+      inputPath: [`${main}；sections/01.tex`, 'sections/02.tex'],
+      inventory: [], baseDir: root,
+    });
+    assert.equal(viaArray.sources.length, 3, '数组元素内的分隔串也被切开');
+    assert.equal(viaArray.missing.length, 0);
+  } finally { rmrf(root); }
+});
+
 // ---------------------------------------------------------------- PROMPT-03 无截断
 test('PROMPT-03 映射表：全文优先，末尾关键行可见；超长按 scope 过滤并显式标注；仍超限则报错', () => {
   const header = '| source_id | scope | action |\n| --- | --- | --- |\n';
@@ -217,6 +247,36 @@ test('PROMPT-03 映射表：全文优先，末尾关键行可见；超长按 sco
   assert.throws(() => RT.selectMapRows(mid, [], { limit: 2000 }), (e) => e.code === 'MAP_TOO_LARGE');
   // 过滤后仍超限 → 明确报错
   assert.throws(() => RT.selectMapRows(`${header}${filler.replaceAll('sec9', 'sec1')}`, ['sec1'], { limit: 2000 }), (e) => e.code === 'MAP_TOO_LARGE');
+});
+
+test('PROMPT-03b 规划角色（无 scope）拿到超过分层上限的整张映射表，不再 MAP_TOO_LARGE', () => {
+  // 生产实证（3.1.1 run #2）：137 单元 source-map 约 21.8K，分层档每张表上限
+  // 12000；planning 没有 scope 键可过滤 → T1_DEPENDENCY 直接 prompt_error，
+  // 规划专员永远起不来。规划角色必须免于分层上限（仍受 maxMapChars 约束）。
+  const { root, selfDir } = mkProject('plan-big');
+  try {
+    const header = '| source_id | scope | action |\n| --- | --- | --- |\n';
+    const rows = Array.from({ length: 500 }, (_, i) =>
+      `| SRC-${String(i).padStart(3, '0')} | sec${(i % 5) + 1} | PRESERVED 断言第 ${i} 条，用于把表撑到分层上限以上 |`).join('\n');
+    const bigMap = `# source-map.md\n\n## 逐行映射\n\n\`\`\`\n${header}${rows}\n\`\`\`\n`;
+    assert.ok(bigMap.length > 12000 && bigMap.length < 40000, `夹具长度 ${bigMap.length} 应落在 12K~40K 之间`);
+    w(path.join(selfDir, 'source-map.md'), bigMap);
+    w(path.join(root, 'src.tex'), 'SRC-BODY\n');
+    const { prompt, meta } = RT.buildDispatchPrompt({
+      dispatch_id: 'dp', stage: 'T1_DEPENDENCY', role: '依赖拓扑规划', prompt_file: 'research_prompt.md',
+      artifacts: ['dependency-map.md'], instruction: 'x',
+      context: { input_path: path.join(root, 'src.tex') },
+    }, { selfDir, engineRoot: ROOT });
+    assert.ok(prompt.includes('用于把表撑到分层上限以上'), '规划角色看到整表（含尾部行）');
+    assert.equal(meta.maps['source-map.md'].filtered, false, '未被 scope 过滤');
+    // 反向：作者角色（有 scope）仍走分层上限，超限按 scope 过滤而非报错
+    const author = RT.buildDispatchPrompt({
+      dispatch_id: 'da', stage: 'T2_SEC1', role: 'r', prompt_file: 'subagent_prompt.md',
+      artifacts: ['sec1.tex'], instruction: 'x', scope: 'sec1',
+      context: { input_path: path.join(root, 'src.tex') },
+    }, { selfDir, engineRoot: ROOT });
+    assert.ok(author.prompt.includes('此处省略'), '作者侧仍按 scope 过滤');
+  } finally { rmrf(root); }
 });
 
 test('PROMPT-03 完整 prompt 超限明确报错 PROMPT_TOO_LARGE；未超限时大来源不被截断', () => {
