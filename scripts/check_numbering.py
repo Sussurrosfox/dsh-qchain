@@ -95,6 +95,16 @@ FORBIDDEN = re.compile(
     r"|\\ifcsname\s*TeacherVersion\s*\\endcsname"
     r"|\\csname\s*TeacherVersion\s*\\endcsname")
 QID = re.compile(r"^\s*%\s*qid:\s*([^\s%]+)")
+# 显示公式（\[...\]）内的并列填空拥挤检测（见 check_fillin_display_crowding）：
+# 显示公式只在 \\ 或 aligned 等显式换行处断行，选项组本身虽以 / 处 \allowbreak
+# 相连，但在显示行内没有可用的自动断点 → 一行塞两个带长选项组的 \fillin 必然
+# 越出版心被裁切（3.1.1 实测：学生版第 1 页右栏与教师版第 2 页 (a)(b)(d) 行，
+# 第三项括号被版面右边界切掉）。阈值按“选项正文总字符数”计：单个选项组在
+# 双栏版心内可安全折行，两组同处一行才拥挤；40 字符为实测安全线（sec1 L37
+# 两组共 53 字符已溢出，两组共 10 字符的短选项不受影响）。
+RE_DISPLAY_MATH = re.compile(r"\\\[(.+?)\\\]", re.S)
+DISPLAY_CROWDED_OPT_CHARS = 40
+DISPLAY_CROWDED_MIN_FILLINS = 2
 # 可使用 \item 的列表环境（probchain 内部自带一级 enumerate，
 # 其直接 \item 就是题目；choices/tasks 为选择题宏包环境）
 LIST_ENVS = ("enumerate", "itemize", "description", "choices", "tasks",
@@ -368,6 +378,32 @@ def check_fillin_options(name, text, problems):
                 % (where, ans, ", ".join(dup)))
 
 
+def check_fillin_display_crowding(name, text, problems):
+    r"""显示公式内并列多个带选项组的 \fillin 的拥挤检测。
+
+    \[...\] 只在显式换行处断行；选项组虽在 / 处带 \allowbreak，但显示行内
+    没有自动断点，因此同一显示行并列两个带长选项组的填空时，整行会越出版心，
+    最右侧一项及其括号被版面右边界裁切（学生版与教师版同时出现，属实质排版
+    缺陷，不是“轻微 Overfull 告警”）。修法：显式分行（gather/aligned 或拆成
+    两个 \\[ ... \\]），或改写为行内公式。
+    """
+    for m in RE_DISPLAY_MATH.finditer(text):
+        body = m.group(1)
+        fills = [f for f in scan_fillins(body) if (f[3] or "").strip()]
+        if len(fills) < DISPLAY_CROWDED_MIN_FILLINS:
+            continue
+        opt_chars = sum(len((f[3] or "").strip()) for f in fills)
+        if opt_chars < DISPLAY_CROWDED_OPT_CHARS:
+            continue
+        lineno = text.count("\n", 0, m.start()) + 1
+        problems.append(
+            "%s:%d: 同一显示公式 \\[...\\] 内并列 %d 个带选项组的 \\fillin"
+            "（选项正文合计 %d 字符），显示行无法在选项之间断行，整行会越出"
+            "版心、最右一项被裁切；请显式分行（gather/aligned 或拆成两个"
+            " \\[...\\]），或改写为行内公式"
+            % (name, lineno, len(fills), opt_chars))
+
+
 def check_file(workdir, name, problems, warnings, qid_seen):
     """栈式校验单个切片文件；返回 (含probchain, series数, resume数, enum数)。"""
     path = os.path.join(workdir, name)
@@ -535,6 +571,7 @@ def check_file(workdir, name, problems, warnings, qid_seen):
         problems.append("%s: 环境 %s（第 %d 行 \\begin）到文件末尾未闭合"
                         % (name, frame[0], frame[1]))
     check_fillin_options(name, text, problems)
+    check_fillin_display_crowding(name, text, problems)
     teacher_spans = [(m.start(), m.end())
                      for m in re.finditer(r"\\begin\{(solution|teacherNote)\}.*?\\end\{\1\}", text, re.S)]
     has_knowledgebox = any(not any(a <= m.start() < b for a, b in teacher_spans)
