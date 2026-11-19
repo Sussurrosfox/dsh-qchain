@@ -146,6 +146,11 @@ KATEX_MACROS = {
     # --- KaTeX 原生支持的常见关系/二元记号（此前缺漏同理）---
     "triangleleft", "trianglerighteq", "vdash", "dashv", "wr", "models",
     "lnsim", "succ", "prec", "preceq", "succeq", "sqsubseteq", "sqsupseteq",
+    # --- 集合包含族与定界符族补齐（随包 katex.min.js 0.16.9 逐一核验存在）---
+    # 此前缺 \subsetneqq/\middle 等，导致 .qc-math 被判“含 KaTeX 不支持的宏”
+    # 而整节返修（学生侧其实渲染正常，属假阳性）。
+    "middle", "subsetneqq", "supsetneqq", "nsubseteq", "nsupseteq",
+    "nleftrightarrow", "smallsetminus", "xlongequal", "leqslant", "geqslant",
 }
 # 白名单判定：剥掉反斜杠后的命令名（可能带 * 后缀）
 KATEX_EXTRA = {"qmathlit", "qrawhtml"}

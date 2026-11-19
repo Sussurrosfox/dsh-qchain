@@ -316,6 +316,12 @@ def _find_math_end(text, i):
     r"""text[i]=='$'；返回匹配的结束 '$' 位置（无匹配返回 -1）。
 
     \$ 为转义美元符，不算定界；$$ 为显示公式定界。
+
+    缺陷复盘：\fillin 的答案/选项参数里本身可能自带 $...$（真实切片写法
+    `\mathrm{Span}(\bm v)=\fillin[$W_{\bm v}$]{2.0cm}[$W_{\bm v}$/$\{\bm 0\}$]$`），
+    旧实现把答案参数里的 $ 当成数学段结束符，整段被截断成
+    `…=\fillin[` + 残余源码。故遇到 \fillin 时先按其三段参数（[答案]{宽度}[选项]）
+    整体跳过，参数内的 $ 不参与定界判定。
     """
     n = len(text)
     display = text[i:i + 2] == "$$"
@@ -323,6 +329,12 @@ def _find_math_end(text, i):
     while j < n:
         c = text[j]
         if c == "\\":
+            m = RE_CTRL.match(text, j)
+            if m and m.group(1) == "fillin":
+                k = _skip_fillin_args(text, m.end())
+                if k > m.end():
+                    j = k
+                    continue
             j += 2
             continue
         if display and text[j:j + 2] == "$$":
@@ -331,6 +343,33 @@ def _find_math_end(text, i):
             return j
         j += 1
     return -1
+
+
+def _skip_fillin_args(text, k):
+    r"""从 \fillin 之后跳过 [答案]{宽度}[选项] 三段参数，返回新的扫描位置。
+
+    参数缺失/不闭合时按“未跳过”处理（返回原位置），交给后续逻辑照旧报错，
+    不吞掉正文。
+    """
+    n = len(text)
+    start = k
+    for kind in ("bracket", "brace", "bracket"):
+        while k < n and text[k] in " \t\n":
+            k += 1
+        if k >= n:
+            return start
+        if kind == "bracket" and text[k] != "[":
+            break
+        if kind == "brace" and text[k] != "{":
+            break
+        if kind == "bracket":
+            k2, _, ok = scan_bracket(text, k)
+        else:
+            k2, _, ok = scan_brace(text, k)
+        if not ok:
+            return start
+        k = k2
+    return k
 
 
 # ---------------------------------------------------------------------------
@@ -487,17 +526,33 @@ def inline_to_html(text, ctx):
             continue
         if c == "\\":
             # LaTeX 定界数学：\[ ... \] 与 \( ... \)
+            #
+            # 缺陷复盘（RENDER 事故）：早期只在 $...$ 分支里拆分内嵌 \fillin，
+            # \[...\] 与 \(...\) 两支直接把整段交给 math_span_html，于是
+            #   \[ \bm u = \fillin[(-2,7,0)]{2.4cm}[...] \]
+            # 这类“展示公式里嵌填空”的写法会把 \fillin 一起塞进 qc-math：
+            # KaTeX 报 Undefined control sequence: \fillin，公式与槽位同时
+            # 丢失（HTML 侧槽位 60 vs 源级 77、选项按钮 180 vs 231）。
+            # 四支定界符现在同口径：先按顶层 \fillin 切分，再逐段经
+            # math_prepare（展示宏展开 + 汉字兜底）。
             if text[i:i + 2] == "\\[":
                 j = text.find("\\]", i + 2)
                 if j >= 0:
-                    # 四种定界符统一经 math_prepare（展示宏展开 + 汉字兜底）
-                    out.append(math_span_html(text[i + 2:j], True))
+                    body = text[i + 2:j]
+                    if "\\fillin" in body:
+                        out.append(split_math_fillin(body, ctx, True))
+                    else:
+                        out.append(math_span_html(body, True))
                     i = j + 2
                     continue
             if text[i:i + 2] == "\\(":
                 j = text.find("\\)", i + 2)
                 if j >= 0:
-                    out.append(math_span_html(text[i + 2:j], False))
+                    body = text[i + 2:j]
+                    if "\\fillin" in body:
+                        out.append(split_math_fillin(body, ctx, False))
+                    else:
+                        out.append(math_span_html(body, False))
                     i = j + 2
                     continue
             m = RE_CTRL.match(text, i)
@@ -744,27 +799,99 @@ def lead_to_html(text, ctx):
     return inline_to_html(text.strip(), ctx)
 
 
+#: 数学段内嵌 \fillin 被切成多段时，切点必须“自动闭合 + 重开”未配平的
+#: 定界符（\left/\right 与 \big( 族）。否则形如
+#:   \[\bm u=\sum_{k}\Big(\ \fillin[...]{2.4cm}[...]\ \Big)\bm v_k\]
+#: 会被切成 "\bm u=\sum\Big( " 与 " \ \Big)\bm v_k" 两段，各自 KaTeX
+#: 报 Expected ')'，学生版公式整块变源码。
+DELIM_OPENERS = {
+    "\\{", "\\lbrace", "\\langle", "\\lfloor", "\\lceil",
+    "\\lvert", "\\lVert", "\\lbrack", "\\lgroup", "(", "[", "|", "\\|",
+}
+#: 带尺寸前缀的定界符：\bigl( → 闭合用 \bigr)，\big( → 闭合用 \big)
+SIZED_OPEN_PREFIX = {"bigl": "bigr", "Bigl": "Bigr",
+                     "biggl": "biggr", "Biggl": "Biggr",
+                     "big": "big", "Big": "Big",
+                     "bigg": "bigg", "Bigg": "Bigg"}
+SIZED_CLOSE_PREFIX = {"bigr": "bigl", "Bigr": "Bigl",
+                      "biggr": "biggl", "Biggr": "Biggl"}
+
+RE_MATH_DELIM = re.compile(
+    r"\\(left|right|middle)\s*(\\[a-zA-Z]+|\\[^a-zA-Z]|[^\sa-zA-Z])"
+    r"|\\(bigl|Bigl|biggl|Biggl|bigr|Bigr|biggr|Biggr"
+    r"|big|Big|bigg|Bigg)\s*(\\[a-zA-Z]+|\\[^a-zA-Z]|[^\sa-zA-Z])")
+
+
+def _push_delim(stack, m):
+    r"""登记一个数学定界符：开者入栈（记“重开串/闭合串”），闭者出栈。
+
+    闭合串一律用**空定界符**（\right. / \bigr. 这类），既让左侧分段独立
+    通过 KaTeX，又不额外画出多余的括号——左右两段拼起来仍是
+    「( … 槽位 … )」的正常观感。
+    """
+    if m.group(1):                      # \left / \right / \middle
+        kind, char = m.group(1), m.group(2)
+        if kind == "middle":
+            return
+        if kind == "left":
+            stack.append(("\\left" + char, "\\right."))
+        elif stack:
+            stack.pop()
+        return
+    prefix, char = m.group(3), m.group(4)
+    if prefix in SIZED_CLOSE_PREFIX:
+        if stack:
+            stack.pop()
+        return
+    if prefix in SIZED_OPEN_PREFIX and (char in DELIM_OPENERS
+                                       or prefix.endswith("l")):
+        close_prefix = SIZED_OPEN_PREFIX[prefix]
+        stack.append(("\\%s%s" % (prefix, char),
+                      "\\%s." % close_prefix))
+        return
+    if stack:                           # 未登记形态的闭合符：容错出栈
+        stack.pop()
+
+
 def split_math_fillin(body, ctx, display=False):
     r"""拆分“数学段内嵌 \fillin”：数学正文 → 槽位 HTML → 数学正文…
 
     典型写法 $Hr = \fillin[{...}]{2.6cm}[...]$：\fillin 不是数学命令，
     整段交给 KaTeX 会报未定义命令并使公式与槽位同时丢失，故按顶层
     \fillin 位置切分（花括号深度 0 处才算顶层）。
+
+    切点处若仍有未配平的定界符（\left( ... 尚未见到 \right)），左侧段
+    自动补闭合符、右侧段自动重开——两段都能独立通过 KaTeX 严格校验。
     """
     out = []
     seg_start = 0
+    prefix = ""            # 切点后需要重开的定界符串
+    stack = []             # [(重开串, 闭合串)]
     i, n, depth = 0, len(body), 0
+
+    def flush(end):
+        seg = prefix + body[seg_start:end]
+        if not seg.strip():
+            return
+        if stack:
+            seg = seg + "".join(close for _, close in reversed(stack))
+        out.append(math_span_html(seg, display))
+
     while i < n:
         c = body[i]
         if c == "\\":
             m = RE_CTRL.match(body, i)
             if m and m.group(1) == "fillin" and depth == 0:
-                seg = body[seg_start:i]
-                if seg.strip():
-                    out.append(math_span_html(seg, display))
+                flush(i)
                 i, slot_html = _convert_fillin(body, m.end(), ctx)
                 out.append(slot_html)
                 seg_start = i
+                prefix = "".join(reopen for reopen, _ in stack)
+                continue
+            dm = RE_MATH_DELIM.match(body, i)
+            if dm:
+                _push_delim(stack, dm)
+                i = dm.end()
                 continue
             i = m.end() if m else i + 2
             continue
@@ -773,9 +900,7 @@ def split_math_fillin(body, ctx, display=False):
         elif c == "}":
             depth = max(0, depth - 1)
         i += 1
-    tail = body[seg_start:]
-    if tail.strip():
-        out.append(math_span_html(tail, display))
+    flush(n)
     return "".join(out)
 
 
