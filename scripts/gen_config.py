@@ -37,6 +37,10 @@ FIELDS = {
     "headheight": ("dim", None),
     "columns": ("int", None),
     "main_title": ("text", None),
+    # 页首副标题（可选）：容纳「课程编号 + 本节标题」这类双口径——主标题写课程
+    # 编号（如 LA.2.1.1 线性空间），副标题写本节对应关系（如 § 3.1.1 子空间与基），
+    # 避免学生在首页看到两个互不解释的模块名。缺键 = 不渲染副标题行。
+    "main_subtitle": ("text", None),
     "teacher_head_left": ("text", None),
     "output_format": ("enum", ("both", "pdf", "html")),
     "delivery_profile": ("enum", ("classroom", "self_study", "teaching")),
@@ -529,8 +533,9 @@ def generate(tdir):
             opts.append("%s=%s" % (geo_map.get(k, k), cfg[k]))
     geometry = "\\usepackage[\n  " + ",\n  ".join(opts) + "\n]{geometry}\n"
 
-    text_keys = ["columns", "main_title", "teacher_head_left", "output_format", "delivery_profile"]
-    defaults = {"columns": "2", "output_format": "both", "delivery_profile": "self_study"}
+    text_keys = ["columns", "main_title", "main_subtitle", "teacher_head_left", "output_format", "delivery_profile"]
+    defaults = {"columns": "2", "main_subtitle": "",
+                "output_format": "both", "delivery_profile": "self_study"}
 
     def csname(k):  # 下划线转 CamelCase（@ 在导言区不是字母，不可用）
         return "pd" + "".join(w.capitalize() for w in k.split("_"))

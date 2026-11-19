@@ -16,6 +16,9 @@
 \begin{document}
 \begin{center}
   {\Huge \textbf{\pdMainTitle}}
+  % 页首副标题：config.yaml 的 main_subtitle（可选）。判空后渲染，缺键时整行不出现，
+  % 避免「课程编号作主标题」时学生看不到本节到底对应哪一节教材。
+  \if\relax\detokenize\expandafter{\pdMainSubtitle}\relax\else\\[2pt]{\large \pdMainSubtitle}\fi
 \end{center}
 \raggedcolumns
 \pdBeginColumns
