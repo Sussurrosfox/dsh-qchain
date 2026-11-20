@@ -1,6 +1,7 @@
 """graph.py — StateGraph assembly for QChain (题链) Pipeline.
 """
 
+import functools
 from typing import Optional, Any
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver
@@ -42,7 +43,10 @@ from .nodes import (
     node_repair_deterministic,
     node_t2_plan_check,
     node_t2_dispatch_check,
-    node_t2_join_check
+    node_t2_join_check,
+    # WP-7 / WP-11（Wave-3）：引擎 hook 登记 + 真人复核断点节点
+    node_t2_register_hooks,
+    node_t4_human_review
 )
 from .nodes.fast_mapping_nodes import (
     node_fast_t1_request_unified_plan,
@@ -79,6 +83,8 @@ from .edges import (
     route_after_t4_review_dispatch,
     route_after_t4_review_join,
     route_after_acceptance_verify,
+    # WP-11（Wave-3）：真人冒烟复核断点出边路由
+    route_after_human_review,
     route_after_repair_dispatch,
     route_after_repair_await,
     route_after_deterministic_repair,
@@ -98,6 +104,61 @@ from .edges import (
 )
 
 
+# ---------------------------------------------------------------- 状态瘦身 ----
+# 事故复盘（2026-11-20，3.1.1 学案 run）：history 与 dispatch_history 只增不减，
+# 而 LangGraph 每走一步就把**整个** channel 新值写进 checkpoints/writes
+# （writes 表按 checkpoint 累积、不做覆盖），于是存储量按 O(步数 × 列表长度)
+# 膨胀——本项目单条线程 54.7k 行 writes 达 14.8 GB（history 12.8 GB、
+# dispatch_history 1.3 GB），29 GB 的 checkpoint 库让每次 resume 都要序列化
+# 数 MB、耗时数十秒，最终 resume 超时失败。
+#
+# 修法：节点返回值里的 history / dispatch_history 统一做「保留尾部 + 单条截断」。
+# 语义不变（轨迹只用于人读与排障，任何判定都不读被裁掉的历史尾部），
+# 但单步写入量从 MB 级降到几十 KB 级。
+HISTORY_MAX_ENTRIES = 300
+HISTORY_MAX_CHARS = 4000
+DISPATCH_HISTORY_MAX_ENTRIES = 40
+HISTORY_TRIM_MARK = "…（超长条目已截断，原长 %d 字）"
+
+
+def trim_history_entries(items: Any, *, max_entries: int = HISTORY_MAX_ENTRIES,
+                         max_chars: int = HISTORY_MAX_CHARS) -> Any:
+    """裁掉超额的历史尾部并按字符数截断单条（返回新列表，不改入参）。"""
+    if not isinstance(items, list):
+        return items
+    tail = items[-max_entries:] if max_entries > 0 else []
+    out = []
+    for item in tail:
+        if isinstance(item, str) and len(item) > max_chars:
+            out.append(item[:max_chars] + (HISTORY_TRIM_MARK % len(item)))
+        else:
+            out.append(item)
+    return out
+
+
+def trim_state_patch(patch: Any) -> Any:
+    """对节点返回的补丁做历史瘦身（dict 且含历史 channel 时才动，其余原样返回）。"""
+    if not isinstance(patch, dict):
+        return patch
+    if "history" in patch:
+        patch["history"] = trim_history_entries(patch["history"])
+    if "dispatch_history" in patch:
+        patch["dispatch_history"] = trim_history_entries(
+            patch["dispatch_history"], max_entries=DISPATCH_HISTORY_MAX_ENTRIES,
+            max_chars=HISTORY_MAX_CHARS)
+    return patch
+
+
+def _add_node(workflow: Any, name: str, handler: Any) -> None:
+    """注册节点，并在返回值上套一层历史瘦身（所有节点一视同仁，避免漏改）。"""
+
+    @functools.wraps(handler)
+    def _wrapped(state: Any, *args: Any, **kwargs: Any) -> Any:
+        return trim_state_patch(handler(state, *args, **kwargs))
+
+    workflow.add_node(name, _wrapped)
+
+
 def create_legacy_graph(checkpointer: Optional[Any] = None) -> Any:
     """Build and compile the legacy-v1 graph (既有节点名与边一律保持不变)。
 
@@ -108,48 +169,54 @@ def create_legacy_graph(checkpointer: Optional[Any] = None) -> Any:
     workflow = StateGraph(ShrinkCoursewareState)
 
     # 1. Register all nodes
-    workflow.add_node("phase0_breakpoint", node_phase0_breakpoint)
-    workflow.add_node("t0_init_scaffold", node_t0_init_scaffold)
+    _add_node(workflow, "phase0_breakpoint", node_phase0_breakpoint)
+    _add_node(workflow, "t0_init_scaffold", node_t0_init_scaffold)
 
     # T1: Mapping
-    workflow.add_node("t1_request_source_audit", node_t1_request_source_audit)
-    workflow.add_node("t1_await_source_audit", node_t1_await_source_audit)
-    workflow.add_node("t1_request_dependency_plan", node_t1_request_dependency_plan)
-    workflow.add_node("t1_await_dependency_plan", node_t1_await_dependency_plan)
-    workflow.add_node("t1_request_coverage_plan", node_t1_request_coverage_plan)
-    workflow.add_node("t1_await_coverage_plan", node_t1_await_coverage_plan)
-    workflow.add_node("t1_verify_mapping", node_t1_verify_mapping)
+    _add_node(workflow, "t1_request_source_audit", node_t1_request_source_audit)
+    _add_node(workflow, "t1_await_source_audit", node_t1_await_source_audit)
+    _add_node(workflow, "t1_request_dependency_plan", node_t1_request_dependency_plan)
+    _add_node(workflow, "t1_await_dependency_plan", node_t1_await_dependency_plan)
+    _add_node(workflow, "t1_request_coverage_plan", node_t1_request_coverage_plan)
+    _add_node(workflow, "t1_await_coverage_plan", node_t1_await_coverage_plan)
+    _add_node(workflow, "t1_verify_mapping", node_t1_verify_mapping)
 
     # T2: Sections & Assembly（P1：fan-out 派发链替换原串行首次写作链；
     # §6：写作轮之后是语义审读轮 Writer → Checker → Gate）
-    workflow.add_node("t2_plan_dispatch", node_t2_plan_dispatch)
-    workflow.add_node("t2_dispatch_sections", node_t2_dispatch_sections)
-    workflow.add_node("t2_join_sections", node_t2_join_sections)
-    workflow.add_node("t2_plan_check", node_t2_plan_check)
-    workflow.add_node("t2_dispatch_check", node_t2_dispatch_check)
-    workflow.add_node("t2_join_check", node_t2_join_check)
-    workflow.add_node("t2_submit_and_check_sections", node_t2_submit_and_check_sections)
-    workflow.add_node("t2_assemble_main", node_t2_assemble_main)
-    workflow.add_node("t2_shuffle_options", node_t2_shuffle_options)
+    _add_node(workflow, "t2_plan_dispatch", node_t2_plan_dispatch)
+    _add_node(workflow, "t2_dispatch_sections", node_t2_dispatch_sections)
+    _add_node(workflow, "t2_join_sections", node_t2_join_sections)
+    _add_node(workflow, "t2_plan_check", node_t2_plan_check)
+    _add_node(workflow, "t2_dispatch_check", node_t2_dispatch_check)
+    _add_node(workflow, "t2_join_check", node_t2_join_check)
+    _add_node(workflow, "t2_submit_and_check_sections", node_t2_submit_and_check_sections)
+    _add_node(workflow, "t2_assemble_main", node_t2_assemble_main)
+    # WP-7：装配成功后先经引擎登记对话 hook（dialogue-hook 承接记录），
+    # 再进 shuffle —— 与 T2 写作轮产出的对话块闭环（Wave-3 Agent E 交付）。
+    _add_node(workflow, "t2_register_hooks", node_t2_register_hooks)
+    _add_node(workflow, "t2_shuffle_options", node_t2_shuffle_options)
 
     # T3: Verification & Build
-    workflow.add_node("t3_checks", node_t3_checks)
-    workflow.add_node("t3_build", node_t3_build)
-    workflow.add_node("t3_compare", node_t3_compare)
+    _add_node(workflow, "t3_checks", node_t3_checks)
+    _add_node(workflow, "t3_build", node_t3_build)
+    _add_node(workflow, "t3_compare", node_t3_compare)
 
     # T4: Review, Acceptance & Deliver（P2：验收 fan-out 派发链替换原单请求验收链）
-    workflow.add_node("t4_make_review_pack", node_t4_make_review_pack)
-    workflow.add_node("t4_plan_review", node_t4_plan_review)
-    workflow.add_node("t4_dispatch_review", node_t4_dispatch_review)
-    workflow.add_node("t4_join_review", node_t4_join_review)
-    workflow.add_node("t4_verify_acceptance", node_t4_verify_acceptance)
-    workflow.add_node("t4_promote_and_deliver", node_t4_promote_and_deliver)
+    _add_node(workflow, "t4_make_review_pack", node_t4_make_review_pack)
+    _add_node(workflow, "t4_plan_review", node_t4_plan_review)
+    _add_node(workflow, "t4_dispatch_review", node_t4_dispatch_review)
+    _add_node(workflow, "t4_join_review", node_t4_join_review)
+    _add_node(workflow, "t4_verify_acceptance", node_t4_verify_acceptance)
+    # WP-11：验收通过后、交付前插入真人冒烟复核断点（Phase-0 同款人机断点；
+    # 缺 .pd/review/smoke/human-review.json → interrupt 挂起自环）。
+    _add_node(workflow, "t4_human_review", node_t4_human_review)
+    _add_node(workflow, "t4_promote_and_deliver", node_t4_promote_and_deliver)
 
     # Repair loop
-    workflow.add_node("repair_section", node_repair_section)
-    workflow.add_node("repair_await", node_repair_await)
+    _add_node(workflow, "repair_section", node_repair_section)
+    _add_node(workflow, "repair_await", node_repair_await)
     # RC-2：确定性修复执行器（引擎执行 patch_artifact，不派 Agent）
-    workflow.add_node("repair_deterministic", node_repair_deterministic)
+    _add_node(workflow, "repair_deterministic", node_repair_deterministic)
 
     # 2. Connect Edges
     workflow.add_edge(START, "phase0_breakpoint")
@@ -323,6 +390,18 @@ def create_legacy_graph(checkpointer: Optional[Any] = None) -> Any:
         "t2_assemble_main",
         route_after_assemble,
         {
+            # WP-7：装配成功 → 先引擎登记对话 hook，再进 shuffle。
+            "t2_shuffle_options": "t2_register_hooks",
+            END: END
+        }
+    )
+
+    workflow.add_conditional_edges(
+        # WP-7：登记节点输出与 t2_assemble_main 同形（PROCEED/HALTED），
+        # 复用 route_after_assemble：HALTED → END，否则进 shuffle。
+        "t2_register_hooks",
+        route_after_assemble,
+        {
             "t2_shuffle_options": "t2_shuffle_options",
             END: END
         }
@@ -425,9 +504,20 @@ def create_legacy_graph(checkpointer: Optional[Any] = None) -> Any:
         "t4_verify_acceptance",
         route_after_acceptance_verify,
         {
-            "t4_promote_and_deliver": "t4_promote_and_deliver",
+            # WP-11：验收通过的字面量仍由 router 返回，目标重映射到真人复核断点。
+            "t4_promote_and_deliver": "t4_human_review",
             "t4_plan_review": "t4_plan_review",
             "repair_section": "repair_section",
+            END: END
+        }
+    )
+
+    workflow.add_conditional_edges(
+        "t4_human_review",
+        route_after_human_review,
+        {
+            "t4_promote_and_deliver": "t4_promote_and_deliver",
+            "t4_human_review": "t4_human_review",
             END: END
         }
     )
@@ -560,45 +650,49 @@ def create_fast_graph(checkpointer: Optional[Any] = None) -> Any:
     workflow = StateGraph(ShrinkCoursewareState)
 
     # ---- T0：断点确认与脚手架（与 legacy 同名同实现）----
-    workflow.add_node("phase0_breakpoint", node_phase0_breakpoint)
-    workflow.add_node("t0_init_scaffold", node_t0_init_scaffold)
+    _add_node(workflow, "phase0_breakpoint", node_phase0_breakpoint)
+    _add_node(workflow, "t0_init_scaffold", node_t0_init_scaffold)
 
     # ---- T1：一次派发三张映射表 ----
-    workflow.add_node("fast_t1_request_unified_plan",
+    _add_node(workflow, "fast_t1_request_unified_plan",
                       node_fast_t1_request_unified_plan)
-    workflow.add_node("fast_t1_await_unified_plan",
+    _add_node(workflow, "fast_t1_await_unified_plan",
                       node_fast_t1_await_unified_plan)
-    workflow.add_node("fast_t1_verify_unified_mapping",
+    _add_node(workflow, "fast_t1_verify_unified_mapping",
                       node_fast_t1_verify_unified_mapping)
 
     # ---- T2：批写作（无逐节 checker）----
-    workflow.add_node("t2_plan_dispatch", node_t2_plan_dispatch)
-    workflow.add_node("t2_dispatch_sections", node_t2_dispatch_sections)
-    workflow.add_node("t2_join_sections", node_t2_join_sections)
-    workflow.add_node("t2_submit_and_check_sections",
+    _add_node(workflow, "t2_plan_dispatch", node_t2_plan_dispatch)
+    _add_node(workflow, "t2_dispatch_sections", node_t2_dispatch_sections)
+    _add_node(workflow, "t2_join_sections", node_t2_join_sections)
+    _add_node(workflow, "t2_submit_and_check_sections",
                       node_t2_submit_and_check_sections)
-    workflow.add_node("t2_assemble_main", node_t2_assemble_main)
-    workflow.add_node("t2_shuffle_options", node_t2_shuffle_options)
+    _add_node(workflow, "t2_assemble_main", node_t2_assemble_main)
+    # WP-7（Wave-3）：fast 图同样先引擎登记对话 hook 再 shuffle。
+    _add_node(workflow, "t2_register_hooks", node_t2_register_hooks)
+    _add_node(workflow, "t2_shuffle_options", node_t2_shuffle_options)
 
     # ---- T3：分相门禁 + 构建/渲染/对比 ----
-    workflow.add_node("t3_checks", node_t3_checks)
-    workflow.add_node("t3_build", node_t3_build)
-    workflow.add_node("t3_compare", node_t3_compare)
+    _add_node(workflow, "t3_checks", node_t3_checks)
+    _add_node(workflow, "t3_build", node_t3_build)
+    _add_node(workflow, "t3_compare", node_t3_compare)
 
     # ---- T4：合并终审 → 验收 → 发布 ----
-    workflow.add_node("t4_make_review_pack", node_t4_make_review_pack)
-    workflow.add_node("t4_plan_combined_review", node_t4_plan_combined_review)
-    workflow.add_node("t4_dispatch_combined_review",
+    _add_node(workflow, "t4_make_review_pack", node_t4_make_review_pack)
+    _add_node(workflow, "t4_plan_combined_review", node_t4_plan_combined_review)
+    _add_node(workflow, "t4_dispatch_combined_review",
                       node_t4_dispatch_combined_review)
-    workflow.add_node("t4_join_combined_review",
+    _add_node(workflow, "t4_join_combined_review",
                       make_fast_join_combined_review())
-    workflow.add_node("t4_verify_acceptance", node_t4_verify_acceptance)
-    workflow.add_node("t4_promote_and_deliver", node_t4_promote_and_deliver)
+    _add_node(workflow, "t4_verify_acceptance", node_t4_verify_acceptance)
+    # WP-11（Wave-3）：fast 图同样插入真人冒烟复核断点。
+    _add_node(workflow, "t4_human_review", node_t4_human_review)
+    _add_node(workflow, "t4_promote_and_deliver", node_t4_promote_and_deliver)
 
     # ---- 返修回路（与 legacy 同名同实现）----
-    workflow.add_node("repair_section", node_repair_section)
-    workflow.add_node("repair_await", node_repair_await)
-    workflow.add_node("repair_deterministic", node_repair_deterministic)
+    _add_node(workflow, "repair_section", node_repair_section)
+    _add_node(workflow, "repair_await", node_repair_await)
+    _add_node(workflow, "repair_deterministic", node_repair_deterministic)
 
     workflow.add_edge(START, "phase0_breakpoint")
     workflow.add_conditional_edges("phase0_breakpoint", route_after_phase0, {
@@ -652,7 +746,15 @@ def create_fast_graph(checkpointer: Optional[Any] = None) -> Any:
             END: END,
         })
 
-    workflow.add_edge("t2_assemble_main", "t2_shuffle_options")
+    # WP-7（Wave-3）：装配 → 引擎登记 hook → shuffle（条件边保 HALT 安全）。
+    workflow.add_conditional_edges("t2_assemble_main", route_after_assemble, {
+        "t2_shuffle_options": "t2_register_hooks",
+        END: END,
+    })
+    workflow.add_conditional_edges("t2_register_hooks", route_after_assemble, {
+        "t2_shuffle_options": "t2_shuffle_options",
+        END: END,
+    })
     workflow.add_conditional_edges("t2_shuffle_options", route_after_shuffle, {
         "t3_checks": "t3_checks",
         "repair_section": "repair_section",
@@ -712,9 +814,16 @@ def create_fast_graph(checkpointer: Optional[Any] = None) -> Any:
         })
     workflow.add_conditional_edges(
         "t4_verify_acceptance", route_after_fast_acceptance_verify, {
-            "t4_promote_and_deliver": "t4_promote_and_deliver",
+            # WP-11（Wave-3）：验收通过 → 真人复核断点 → 交付。
+            "t4_promote_and_deliver": "t4_human_review",
             "t4_plan_combined_review": "t4_plan_combined_review",
             "repair_section": "repair_section",
+            END: END,
+        })
+    workflow.add_conditional_edges(
+        "t4_human_review", route_after_human_review, {
+            "t4_promote_and_deliver": "t4_promote_and_deliver",
+            "t4_human_review": "t4_human_review",
             END: END,
         })
     workflow.add_edge("t4_promote_and_deliver", END)
