@@ -31,11 +31,16 @@ import datetime as _dt
 import json
 import os
 import shutil
+import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
 # WP-1：契约同步只依赖纯 stdlib 的 contracts（无 langgraph，延迟导入风格不受
 # 影响）；镜像写复用 _atomic_write_json 保证与 Phase 0 冻结时字节级同一格式。
 from .contracts import CONTRACT_REL, _atomic_write_json, canonical_digest
+
+# WP-9：丢弃挂起派发单时对返修预留作废退款。repair_budget 只依赖 stdlib
+# （无 langgraph），无循环导入风险。
+from . import repair_budget
 
 HALT_ACTIONS: Tuple[str, ...] = (
     "abandon_dispatch",
@@ -61,6 +66,102 @@ class RecoveryError(RuntimeError):
 
 def _now() -> str:
     return _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+# 备份前的磁盘余量系数：压缩快照需要约等于「活数据」大小的临时空间，
+# 整份 copy2 需要约等于「文件体积」的空间——两者取较大者再留 10% 余量。
+BACKUP_SPACE_MARGIN = 1.1
+
+
+def _human_bytes(n: float) -> str:
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return "%.2f%s" % (n, unit)
+        n /= 1024.0
+    return "%.2fGB" % n
+
+
+def _compact_snapshot(db_path: str, bak: str) -> bool:
+    """用 SQLite 的 VACUUM INTO 写一份**紧凑**快照（只含活数据）。
+
+    成功返回 True。老版本 SQLite（< 3.27）不支持 VACUUM INTO 时返回 False，
+    由调用方回退到逐页 backup。
+    """
+    conn = sqlite3.connect(db_path, timeout=60)
+    try:
+        if os.path.exists(bak):
+            os.remove(bak)
+        conn.execute("VACUUM INTO ?", (bak,))
+        return True
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        conn.close()
+
+
+def _page_backup(db_path: str, bak: str) -> None:
+    """逐页在线备份（sqlite3 backup API）：不加锁读、不经过 shutil。"""
+    src = sqlite3.connect(db_path, timeout=60)
+    try:
+        dst = sqlite3.connect(bak)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+
+def backup_checkpoint_db(db_path: str, bak: str) -> Dict[str, Any]:
+    """改状态前备份检查点库 → 返回台账片段（体积/磁盘余量/使用的策略）。
+
+    事故背景：历史实现直接 ``shutil.copy2`` 整份库；检查点库曾膨胀到
+    27.7GB（history 无界 + blobs 累积），恢复动作因此在磁盘余量不足时抛
+    ``WinError 112 磁盘空间不足``，把「改外部条件后重跑门禁」这条唯一的
+    合法通道堵死。这里改为：先按活数据体积预检磁盘余量，优先写紧凑快照，
+    失败才回退整份拷贝；预检不足时给出可直接执行的自救命令。
+    """
+    info: Dict[str, Any] = {"backup": bak}
+    size = os.path.getsize(db_path) if os.path.isfile(db_path) else 0
+    free = shutil.disk_usage(os.path.dirname(db_path) or ".").free
+    info["db_size"] = size
+    info["free_before"] = free
+
+    # 活数据体积（page_count - freelist）比文件体积小得多时，紧凑快照更省空间
+    live = size
+    try:
+        conn = sqlite3.connect(db_path, timeout=60)
+        try:
+            page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+            page_count = conn.execute("PRAGMA page_count").fetchone()[0]
+            free_pages = conn.execute("PRAGMA freelist_count").fetchone()[0]
+            live = max(0, (page_count - free_pages)) * page_size
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError:
+        live = size
+
+    # 两条路都可行的最低要求：max(整份拷贝, 紧凑快照)
+    need = max(size, live) * BACKUP_SPACE_MARGIN
+    if free < need:
+        raise RecoveryError(
+            "备份检查点库空间不足：库 %s（活数据 %s），磁盘可用 %s，"
+            "至少需要 %s。请先执行 "
+            "`python scripts/prune_checkpoints.py %s --keep 3 --vacuum` "
+            "瘦身检查点库后再恢复。"
+            % (_human_bytes(size), _human_bytes(live), _human_bytes(free),
+               _human_bytes(need), db_path))
+    info["live_bytes"] = live
+
+    strategy = "vacuum_into"
+    if not _compact_snapshot(db_path, bak):
+        strategy = "sqlite_backup"
+        _page_backup(db_path, bak)
+    info["strategy"] = strategy
+    info["backup_size"] = os.path.getsize(bak) if os.path.isfile(bak) else 0
+    info["free_after"] = shutil.disk_usage(os.path.dirname(db_path) or ".").free
+    return info
 
 
 def build_halt_payload(*, cause: str, reason: str, gate: str = "",
@@ -129,6 +230,35 @@ def _pending_dispatch_id(pending: Any) -> str:
     return os.path.basename(str(pending or ""))
 
 
+def _void_pending_reservation(halt_state: Dict[str, Any],
+                              dispatch_id: Optional[str] = None
+                              ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """WP-9：恢复动作即将丢弃挂起派发单 → 对该单的返修预留作废退款。
+
+    返回 ``(patch, info)``：patch 只含 ``void_repair`` 的持久键（挂起单无
+    返修预留 / 旧日志无 status → 空 dict，纯 noop）；info 带 action/scope
+    供台账记录 ``refunded``。
+
+    * 优先取挂起单自身的 id（dict / 路径串两形态统一经
+      ``_pending_dispatch_id`` 归一）；挂起单已不在 state 时回退用调用方
+      显式指定的 ``dispatch_id``（abandon 的 want 与 cur 同源，幂等）。
+    * 原因固定 ``dropped_by_recovery``：恢复动作丢单退款（闭集成员），
+      log 条目标 voided + 原因、不物理删除——审计轨迹保留。
+    """
+    pending_id = _pending_dispatch_id(halt_state.get("pending_dispatch")) \
+        or str(dispatch_id or "")
+    # 旧检查点挂起单是请求文件路径（basename 带 .json 后缀），而返修台账
+    # 条目存的是裸 dispatch_id——剥后缀再查，否则旧形态挂起单永远查不中。
+    if pending_id.endswith(".json"):
+        pending_id = pending_id[:-len(".json")]
+    if not pending_id:
+        return {}, {"action": "noop", "why": "no_pending_dispatch",
+                    "scope": None}
+    info = repair_budget.void_repair(
+        halt_state, pending_id, repair_budget.VOID_DROPPED_BY_RECOVERY)
+    return info.get("patch") or {}, info
+
+
 def _patch_for(action: str, *, self_dir: str, target: Optional[str],
                dispatch_id: Optional[str], budgets: Dict[str, int],
                reason: str, halt_state: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
@@ -161,6 +291,11 @@ def _patch_for(action: str, *, self_dir: str, target: Optional[str],
                       "pending_dispatch": None,
                       "repair_target": None,
                       "semantic_repair_target": None})
+        # WP-9（fix-plan-20261119，恢复丢单退款）：撤销动作丢弃挂起单 →
+        # 该单的返修预留按 dropped_by_recovery 作废退款（预留计数释放回
+        # 限额口径；非返修单 / 旧日志无 status → 纯 noop，patch 不变）。
+        void_patch, _void_info = _void_pending_reservation(halt_state, dispatch_id)
+        patch.update(void_patch)
         return "repair_section", patch
 
     if action == "reroute_to":
@@ -173,6 +308,12 @@ def _patch_for(action: str, *, self_dir: str, target: Optional[str],
         patch = dict(clear)
         patch.update({"stage": "ROUTED", "pending_dispatch": None,
                       "repair_target": None, "reroute_target": target})
+        # Wave-3 遗留 A（与 abandon_dispatch/retry_gate 同款退款）：reroute_to
+        # 同样丢弃挂起派发单 → 该单的返修预留按 dropped_by_recovery 作废退款，
+        # 否则这张永远不会跑的单永久占用 by_scope 计数（HALT 动作里只有它漏了
+        # _void_pending_reservation 接线）。非返修单 → 纯 noop，patch 不变。
+        void_patch, _void_info = _void_pending_reservation(halt_state)
+        patch.update(void_patch)
         return "t2_shuffle_options", patch
 
     if action == "relax_budget":
@@ -221,6 +362,10 @@ def _patch_for(action: str, *, self_dir: str, target: Optional[str],
     # retry_gate
     patch = dict(clear)
     patch.update({"stage": "T3_CHECKS_PENDING", "pending_dispatch": None})
+    # WP-9（fix-plan-20261119，恢复丢单退款）：retry_gate 同样会清空挂起
+    # 单——丢弃的派发单若带返修预留，按 dropped_by_recovery 作废退款。
+    void_patch, _void_info = _void_pending_reservation(halt_state)
+    patch.update(void_patch)
     return "repair_await", patch
 
 
@@ -347,6 +492,20 @@ def recover(self_dir: str, *, action: str, approved_by: str,
             "total": [old_cfg.get("repair_max_total"),
                       new_cfg.get("repair_max_total")],
         }
+    # WP-9 审计：丢弃挂起单的动作（abandon_dispatch / retry_gate /
+    # reroute_to——Wave-3 遗留 A 补入）→ 被丢弃单的返修预留是否已作废退款。
+    # void_repair 是纯函数，_patch_for 内已把退款键合入 patch；这里再算一次
+    # 只为把结果记进台账（幂等、不重复退）。
+    if action in ("abandon_dispatch", "retry_gate", "reroute_to"):
+        _void_patch, void_info = _void_pending_reservation(state, dispatch_id)
+        if void_info.get("action") == "voided":
+            ledger["refunded"] = True
+            ledger["refunded_scope"] = void_info.get("scope")
+            ledger["refunded_reason"] = repair_budget.VOID_DROPPED_BY_RECOVERY
+        else:
+            # 挂起单无返修预留（普通派发单 / 旧日志无 status / 已终态）→
+            # 如实记 false，不虚报退款。
+            ledger["refunded"] = False
     if dry_run:
         ledger["applied"] = False
         return ledger
@@ -354,8 +513,13 @@ def recover(self_dir: str, *, action: str, approved_by: str,
     # 备份 → 改状态 → 记账
     ts = _now()
     bak = "%s.bak-recover-%s" % (db_path, ts)
-    shutil.copy2(db_path, bak)
+    backup_info = backup_checkpoint_db(db_path, bak)
     ledger["backup"] = bak
+    ledger["backup_strategy"] = backup_info.get("strategy")
+    ledger["backup_bytes"] = backup_info.get("backup_size")
+    ledger["db_size_bytes"] = backup_info.get("db_size")
+    ledger["free_before_bytes"] = backup_info.get("free_before")
+    ledger["free_after_bytes"] = backup_info.get("free_after")
 
     new_cfg = app.update_state(cfg, patch, as_node=as_node)
     ledger["after_checkpoint_id"] = new_cfg["configurable"].get("checkpoint_id")
