@@ -16,6 +16,72 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 import evidence
 
+# WP-5：占位废件瞬态重试通道（事故背景见 scripts/evidence.py 的 WP-5 节：
+# 验收子 Agent 曾把记录写成 5 字节 "{...}"、16 字节 "   <content>\n   "、
+# 10 字节 "{...md...}"，派发台账照样 status=ok，废件却把 acceptance_rounds
+# 熔断轮次白烧光）。废件是子 Agent 瞬态失败（类似空输出 content_error），
+# 走独立瞬态重试计数，不烧验收轮次；连续达上限才 HALT，真实记录一出现
+# 即连败清零。
+JUNK_RETRY_CAP = 3
+_JUNK_LEDGER_NAME = "acceptance-junk-retries.json"
+
+
+def _junk_ledger_path(self_dir: str) -> str:
+    """占位废件连败台账（磁盘持久化：state schema 不动，断点恢复也存活）。"""
+    return os.path.join(self_dir, ".pd", _JUNK_LEDGER_NAME)
+
+
+def _load_junk_ledger(self_dir: str) -> Dict[str, int]:
+    """读台账；缺失/损坏/结构不对一律按空台账处理（容错优先）。"""
+    try:
+        with open(_junk_ledger_path(self_dir), "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: Dict[str, int] = {}
+    for k, v in data.items():
+        if (isinstance(k, str) and k and isinstance(v, int)
+                and not isinstance(v, bool) and v > 0):
+            out[k] = v
+    return out
+
+
+def _save_junk_ledger(self_dir: str, ledger: Dict[str, int]) -> bool:
+    """原子落盘（tmp + os.replace）；写失败返回 False，瞬态重试照常派发。"""
+    try:
+        path = _junk_ledger_path(self_dir)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(ledger, f, ensure_ascii=False, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def _reset_junk_streaks(self_dir: str, scopes, history: List[str]) -> None:
+    """给定 scope 出现真实（非废件）记录：占位废件连败计数清零并落盘。"""
+    ledger = _load_junk_ledger(self_dir)
+    stale = [s for s in scopes if s in ledger]
+    if not stale:
+        return
+    for s in stale:
+        ledger.pop(s, None)
+    if ledger:
+        _save_junk_ledger(self_dir, ledger)
+    else:
+        try:
+            os.remove(_junk_ledger_path(self_dir))
+        except OSError:
+            pass
+    history.append(
+        "T4: %s 验收记录真实产出，占位废件连败清零" % "、".join(sorted(stale))
+    )
+
 
 def node_t4_make_review_pack(state: ShrinkCoursewareState) -> Dict[str, Any]:
     """T4: Generate student review pack for controlled acceptance and populate classroom-plan.md."""
@@ -47,6 +113,32 @@ def node_t4_make_review_pack(state: ShrinkCoursewareState) -> Dict[str, Any]:
     }
 
 
+def _pass_scope_fingerprint(self_dir: str, expected_scopes: List[str]) -> frozenset:
+    r"""本轮验收里「已 PASS 的切片集合」——验收轮次计数的进展基准。
+
+    事故复盘（3.1.1 学案 acceptance_rounds 9 > 8 熔断）：轮次计数只增不减，
+    于是「四节里三节已修成 PASS、只剩一节反复返修」也会被总量上限按死，
+    而每一轮确实是**有进展**的（sec0 从 REVISE 修到 PASS 就花了 5 轮）。
+    这里把「已 PASS 的切片集合」当作进展指纹：只要较上一轮严格变大，
+    就说明验收确实向前推进，轮次计数归零，上限只约束「连续无进展」的循环。
+    """
+    passed = set()
+    for sec in expected_scopes or []:
+        if not isinstance(sec, str) or not sec:
+            continue
+        path = os.path.join(self_dir, ".pd", "acceptance", sec + ".json")
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        conclusion = str((data or {}).get("conclusion")
+                         or (data or {}).get("status") or "").upper()
+        if conclusion == "PASS":
+            passed.add(sec)
+    return frozenset(passed)
+
+
 def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
     """T4: Verify pedagogical acceptance report status with evidence binding (B4)."""
     self_dir = state.get("self_dir") or state.get("project_root", ".")
@@ -60,6 +152,21 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
         dict(state, self_dir=self_dir),
         repair_budget.load_repair_overrides(self_dir),
     )
+
+    # 进展感知的轮次基准：已 PASS 的切片集合严格变大 = 验收确有推进，
+    # 轮次计数归零。上限只用来掐「原地打转」的循环，不再把级联返修按死。
+    expected_for_progress = [s for s in (state.get("expected_sections") or [])
+                             if isinstance(s, str) and s]
+    progress_now = _pass_scope_fingerprint(self_dir, expected_for_progress)
+    progress_prev = frozenset(str(s) for s in (state.get("acceptance_progress") or []))
+    base_rounds = state.get("acceptance_rounds", 0)
+    if progress_now - progress_prev:
+        advanced = "、".join(sorted(progress_now - progress_prev))
+        history.append(
+            f"T4: 验收取得进展（新增 PASS 切片: {advanced}），验收轮次计数归零"
+            f"（原 {base_rounds} 轮，上限 {round_limit}，来源 {round_limit_source}）"
+        )
+        base_rounds = 0
 
     # 当前证据基线：内容摘要 + 按 output_format 对应存在的学生版产物哈希
     fmt = state.get("output_format") or (state.get("user_spec") or {}).get("output_format") or "both"
@@ -87,11 +194,15 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
     issues = []
     conclusion = "MISSING"
     data = None
+    chapter_raw = None
 
     if os.path.isfile(report_path):
         try:
             with open(report_path, "r", encoding="utf-8-sig") as f:
-                data = json.load(f)
+                # WP-5：先留原文再解析——解析失败时把原文交给占位废件判定，
+                # 与"真实内容写坏格式"（格式坏）区分。
+                chapter_raw = f.read()
+            data = json.loads(chapter_raw)
             status_val = str(data.get("conclusion") or data.get("status") or "").upper()
             conclusion = status_val or "UNKNOWN"
             issues = data.get("issues", [])
@@ -122,6 +233,34 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
         passed = True
         status = "PASS"
 
+    # WP-5：占位废件扫描（仅未通过时）。fan-in 汇总的 chapter.json 本身
+    # 永远是机器合法形态（哪怕其 NEEDS_EVIDENCE 正是废件记录造成的），
+    # 所以必须连同各 scope 记录与 chapter.json 原文一起扫，才能把失败
+    # 归因到"子 Agent 输出了占位垃圾"而不是烧验收轮次。
+    junk_map: Dict[str, List[Dict[str, Any]]] = {}
+    if not passed:
+        expected_scopes = [s for s in (state.get("expected_sections") or [])
+                           if isinstance(s, str) and s]
+        clean_scopes = set()
+        try:
+            junk_map, clean_scopes = evidence.scan_acceptance_junk(
+                self_dir, expected_scopes, chapter_source=chapter_raw)
+        except Exception as exc:
+            # 扫描自身故障按「无法判定」处理：回落原语义，绝不因扫描
+            # 失败而多烧或漏烧轮次。
+            history.append(f"T4: 占位废件扫描失败（按原语义处理）: {exc}")
+        if junk_map:
+            issues = list(issues) + [
+                {"category": "PARSE_JUNK",
+                 "message": "%s（%s）: %s" % (ent.get("file", "?"),
+                                              ent.get("code", "?"),
+                                              ent.get("detail", ""))}
+                for ents in junk_map.values() for ent in ents
+            ]
+        if clean_scopes:
+            # 真实记录出现：该 scope 的占位废件连败清零。
+            _reset_junk_streaks(self_dir, clean_scopes, history)
+
     gate = GateReport(
         gate_name="pedagogical_acceptance",
         status=status,
@@ -133,7 +272,7 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
 
     def _redispatch(reason_label: str) -> Dict[str, Any]:
         """重新派发独立教学验收（带轮次熔断，防死循环）。"""
-        rounds = state.get("acceptance_rounds", 0) + 1
+        rounds = base_rounds + 1
         if rounds > round_limit:
             history.append(
                 f"T4: 验收证据{reason_label}，重新派发轮次超限（{rounds} > {round_limit}，"
@@ -142,6 +281,7 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
             return {
                 "acceptance_gate": gate,
                 "acceptance_rounds": rounds,
+                "acceptance_progress": sorted(progress_now),
                 "stage": "HALTED",
                 "routing_action": "HALT",
                 "error_message": (
@@ -156,10 +296,75 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
         return {
             "acceptance_gate": gate,
             "acceptance_rounds": rounds,
+            "acceptance_progress": sorted(progress_now),
             "stage": "T4_ACCEPTANCE_PENDING",
             "routing_action": "REDISPATCH_ACCEPTANCE",
             "history": history
         }
+
+    def _junk_redispatch() -> Dict[str, Any]:
+        """占位废件 → 瞬态重试（不烧 acceptance_rounds；连续超限才熔断）。
+
+        废件是子 Agent 瞬态失败（字面 "{...}"/"<content>" 模板垃圾），
+        不属于验收结论语义：不消耗验收轮次熔断计数，改记 per-scope
+        独立瞬态重试台账（.pd/acceptance-junk-retries.json，磁盘持久化）。
+        连续达 JUNK_RETRY_CAP 才 HALT；任一轮真实记录出现即连败清零
+        （_reset_junk_streaks）。
+        """
+        ledger = _load_junk_ledger(self_dir)
+        for s in junk_map:
+            ledger[s] = int(ledger.get(s, 0)) + 1
+        if not _save_junk_ledger(self_dir, ledger):
+            history.append(
+                "T4: 占位废件重试计数未能落盘（.pd 不可写），若废件持续请人工介入"
+            )
+        summary = "；".join(
+            "%s: %s" % (s, "；".join(
+                str(ent.get("detail") or ent.get("code")) for ent in ents))
+            for s, ents in sorted(junk_map.items())
+        )
+        over = [(s, n) for s, n in sorted(ledger.items())
+                if n >= JUNK_RETRY_CAP]
+        if over:
+            over_text = "、".join("%s 连续 %d 次" % (s, n) for s, n in over)
+            history.append(
+                "T4: 验收派发产物持续为占位废件（%s），占位废件连续超限，"
+                "熔断停止（瞬态重试上限 %d）" % (over_text, JUNK_RETRY_CAP)
+            )
+            return {
+                "acceptance_gate": gate,
+                # 熔断责任在废件，不在验收轮次：acceptance_rounds 保持不变。
+                "acceptance_rounds": base_rounds,
+                "acceptance_progress": sorted(progress_now),
+                "stage": "HALTED",
+                "routing_action": "HALT",
+                "error_message": (
+                    "独立教学验收派发产物连续为占位废件（占位废件连续超限："
+                    "%s，瞬态重试上限 %d）；子 Agent 未能写出真实验收记录，"
+                    "请重派独立验收或人工核查" % (over_text, JUNK_RETRY_CAP)
+                ),
+                "history": history
+            }
+        counts_text = "、".join(
+            "%s 第 %d 次" % (s, ledger[s]) for s in sorted(junk_map))
+        history.append(
+            "T4: 验收派发产物为占位废件（%s），按瞬态失败重派独立教学验收"
+            "（%s，不烧验收轮次）" % (summary, counts_text)
+        )
+        return {
+            "acceptance_gate": gate,
+            "acceptance_rounds": base_rounds,
+            "acceptance_progress": sorted(progress_now),
+            "stage": "T4_ACCEPTANCE_PENDING",
+            "routing_action": "REDISPATCH_ACCEPTANCE",
+            "history": history
+        }
+
+    if junk_map:
+        # 占位废件（PARSE_JUNK）：子 Agent 瞬态失败，走独立瞬态重试通道，
+        # 不烧 acceptance_rounds 熔断轮次；正常 REVISE / NEEDS_EVIDENCE
+        # （含绑定校验失败、记录缺失、格式坏）语义一律不变。
+        return _junk_redispatch()
 
     if not passed and conclusion in ("MISSING", "PARSE_ERROR", "UNKNOWN"):
         # 缺证据/坏记录：重新派发独立教学验收
@@ -171,7 +376,7 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
 
     if not passed:
         # REVISE：验收专员要求修改 —— 同样消耗验收轮次（修复 REVISE 无限循环）
-        rounds = state.get("acceptance_rounds", 0) + 1
+        rounds = base_rounds + 1
         if rounds > round_limit:
             history.append(
                 f"T4: 验收结论持续为 {conclusion}，轮次超限（{rounds} > {round_limit}，"
@@ -180,6 +385,7 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
             return {
                 "acceptance_gate": gate,
                 "acceptance_rounds": rounds,
+                "acceptance_progress": sorted(progress_now),
                 "stage": "HALTED",
                 "routing_action": "HALT",
                 "error_message": (
@@ -199,6 +405,7 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
             return {
                 "acceptance_gate": gate,
                 "acceptance_rounds": rounds,
+                "acceptance_progress": sorted(progress_now),
                 "stage": "HALTED",
                 "routing_action": "HALT",
                 "error_message": (
@@ -228,6 +435,7 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
         return {
             "acceptance_gate": gate,
             "acceptance_rounds": rounds,
+            "acceptance_progress": sorted(progress_now),
             "stage": "REPAIR_LOOP",
             "routing_action": "REPAIR_SECTION",
             "repair_target": target_sec,
@@ -236,9 +444,14 @@ def node_t4_verify_acceptance(state: ShrinkCoursewareState) -> Dict[str, Any]:
         }
 
     history.append("T4: 教学验收核准通过")
+    # 整章通过 = 记录真实有效：占位废件连败台账清零（下一轮验收从零起算）。
+    passed_scopes = [s for s in (state.get("expected_sections") or [])
+                     if isinstance(s, str) and s] + ["chapter"]
+    _reset_junk_streaks(self_dir, passed_scopes, history)
     return {
         "acceptance_gate": gate,
-        "acceptance_rounds": state.get("acceptance_rounds", 0),
+        "acceptance_rounds": base_rounds,
+        "acceptance_progress": sorted(progress_now),
         "stage": "T4_ACCEPTED",
         "routing_action": "PROCEED",
         "history": history
