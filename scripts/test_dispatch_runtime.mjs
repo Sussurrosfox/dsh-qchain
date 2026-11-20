@@ -423,6 +423,25 @@ test('P2-1 提示词分层：layered 只内嵌摘要 + 附录索引，full 保�
   } finally { rmrf(root); }
 });
 
+test('REVIEW-06 验收提示词内嵌批准台账：有 active 桥批准时不得再判「未批准未核验」', () => {
+  const { root, selfDir } = mkProject('rev-approvals');
+  try {
+    w(path.join(selfDir, 'sec1.tex'), 'SEC1_BODY');
+    w(path.join(selfDir, '.pd', 'approvals.json'), JSON.stringify({
+      schema_version: 1,
+      approvals: [{ id: 'BR-01', kind: 'bridge', scope: 'sec1', status: 'active', reason: '矩阵定义补充' }],
+    }));
+    const { prompt } = RT.buildDispatchPrompt({
+      dispatch_id: 'r', stage: 'T4_REVIEW_SEC1', role: 'r', prompt_file: 'acceptance_prompt.md',
+      artifacts: ['.pd/acceptance/sec1.json'], instruction: 'x', scope: 'sec1', context: {},
+    }, { selfDir, engineRoot: ROOT });
+    assert.ok(prompt.includes('.pd/approvals.json'), '审读包必须列出批准台账路径');
+    assert.ok(prompt.includes('BR-01'), '批准台账内容须内嵌（否则验收员无法核对）');
+    assert.ok(prompt.includes('bridge-approval-unverified'),
+      '须显式说明台账存在 active 条目时不得再判未核验');
+  } finally { rmrf(root); }
+});
+
 test('终审缺少被审候选全文 → REVIEW_TARGET_MISSING', () => {
   const { selfDir } = mkProject('rev-missing');
   assert.throws(() => RT.buildDispatchPrompt({

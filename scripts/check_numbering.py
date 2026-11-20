@@ -103,6 +103,14 @@ QID = re.compile(r"^\s*%\s*qid:\s*([^\s%]+)")
 # 双栏版心内可安全折行，两组同处一行才拥挤；40 字符为实测安全线（sec1 L37
 # 两组共 53 字符已溢出，两组共 10 字符的短选项不受影响）。
 RE_DISPLAY_MATH = re.compile(r"\\\[(.+?)\\\]", re.S)
+# 多行显示环境与 \[...\] 同属“显式分行才有断点”的场合：align/gather/equation/
+# multline/eqnarray/flalign/alignat 及其带星号版本里，每个 \\ 之后才是新的显示行，
+# 故拥挤判定必须按“行”而不是按整块进行（按整块判会把分布在两行的填空误判为
+# 同一行拥挤，也会漏掉“某一行并列两组长选项”的真缺陷）。
+RE_DISPLAY_ENV = re.compile(
+    r"\\begin\{(align|gather|equation|multline|eqnarray|flalign|alignat)(\*?)\}"
+    r"(.+?)\\end\{\1\2\}", re.S)
+RE_MATH_ROW_BREAK = re.compile(r"\\\\\s*(?:\[[^\]]*\])?")
 DISPLAY_CROWDED_OPT_CHARS = 40
 DISPLAY_CROWDED_MIN_FILLINS = 2
 # 可使用 \item 的列表环境（probchain 内部自带一级 enumerate，
@@ -378,30 +386,46 @@ def check_fillin_options(name, text, problems):
                 % (where, ans, ", ".join(dup)))
 
 
-def check_fillin_display_crowding(name, text, problems):
-    r"""显示公式内并列多个带选项组的 \fillin 的拥挤检测。
+def _display_blocks(text):
+    r"""返回所有“需要显式分行才有断点”的数学块：[(start, body)]，按起点排序。
 
-    \[...\] 只在显式换行处断行；选项组虽在 / 处带 \allowbreak，但显示行内
-    没有自动断点，因此同一显示行并列两个带长选项组的填空时，整行会越出版心，
-    最右侧一项及其括号被版面右边界裁切（学生版与教师版同时出现，属实质排版
-    缺陷，不是“轻微 Overfull 告警”）。修法：显式分行（gather/aligned 或拆成
-    两个 \\[ ... \\]），或改写为行内公式。
+    覆盖 \[...\] 与 align/gather/equation/multline/eqnarray/flalign/alignat
+    及其星号版本。alignat 用同一正则即可：其内容同样是 \\ 分行的显示行。
     """
-    for m in RE_DISPLAY_MATH.finditer(text):
-        body = m.group(1)
-        fills = [f for f in scan_fillins(body) if (f[3] or "").strip()]
-        if len(fills) < DISPLAY_CROWDED_MIN_FILLINS:
-            continue
-        opt_chars = sum(len((f[3] or "").strip()) for f in fills)
-        if opt_chars < DISPLAY_CROWDED_OPT_CHARS:
-            continue
-        lineno = text.count("\n", 0, m.start()) + 1
-        problems.append(
-            "%s:%d: 同一显示公式 \\[...\\] 内并列 %d 个带选项组的 \\fillin"
-            "（选项正文合计 %d 字符），显示行无法在选项之间断行，整行会越出"
-            "版心、最右一项被裁切；请显式分行（gather/aligned 或拆成两个"
-            " \\[...\\]），或改写为行内公式"
-            % (name, lineno, len(fills), opt_chars))
+    blocks = [(m.start(), m.group(1)) for m in RE_DISPLAY_MATH.finditer(text)]
+    blocks += [(m.start(3), m.group(3)) for m in RE_DISPLAY_ENV.finditer(text)]
+    blocks.sort()
+    return blocks
+
+
+def check_fillin_display_crowding(name, text, problems):
+    r"""显示公式内并列多个带选项组的 \fillin 的拥挤检测（按显示行判定）。
+
+    \[...\] 与 align/gather/... 只在显式换行处断行；选项组虽在 / 处带
+    \allowbreak，但显示行内没有自动断点，因此同一显示行并列两个带长选项组的
+    填空时，整行会越出版心，最右侧一项及其括号被版面右边界裁切（学生版与教师版
+    同时出现，属实质排版缺陷，不是“轻微 Overfull 告警”）。修法：显式分行
+    （gather/aligned 或拆成两个 \[ ... \]），或改写为行内公式。
+    """
+    for start, body in _display_blocks(text):
+        # 按 \\ 切行，行内再统计；偏移用于报行号
+        offset = 0
+        for seg in RE_MATH_ROW_BREAK.split(body):
+            fills = [f for f in scan_fillins(seg) if (f[3] or "").strip()]
+            if len(fills) >= DISPLAY_CROWDED_MIN_FILLINS:
+                opt_chars = sum(len((f[3] or "").strip()) for f in fills)
+                if opt_chars >= DISPLAY_CROWDED_OPT_CHARS:
+                    # 行号取该显示行首个非空白字符所在行（body 常以换行开头，
+                    # 直接用块起点会指到 \begin{align} 那一行，返修按行号定位会落空）
+                    lead = len(seg) - len(seg.lstrip())
+                    lineno = text.count("\n", 0, start + offset + lead) + 1
+                    problems.append(
+                        "%s:%d: 同一显示行内并列 %d 个带选项组的 \\fillin"
+                        "（选项正文合计 %d 字符），显示行无法在选项之间断行，整行会越出"
+                        "版心、最右一项被裁切；请显式分行（gather/aligned 或拆成两个"
+                        " \\[...\\]），或改写为行内公式"
+                        % (name, lineno, len(fills), opt_chars))
+            offset += len(seg) + 2  # 补上被切掉的 \\ 长度，行号按近似位置计算
 
 
 RE_INLINE_MATH_DOLLAR = re.compile(r"(?<!\\)\$")

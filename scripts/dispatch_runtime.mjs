@@ -849,6 +849,11 @@ export function buildDispatchPrompt(request, envIn) {
     const packFiles = [
       ['.pd', 'reports', 'estimate.json'],
       ['.pd', 'reports', 'check_budget.json'],
+      // W 修复：真人对桥/扩写登记的批准台账必须内嵌给验收员。缺它时验收员在
+      // source-map 里看到 action=BRIDGE / EXTEND 的节点只能判
+      // 「bridge-approval-unverified」——批准确实存在，但证据不在载荷里，
+      // 于是同一 scope 会无限返修（3.1.1 实测 sec1 因此空转两轮）。
+      ['.pd', 'approvals.json'],
       ['.pd', 'review', 'manifest.json'],
       ['.pd', 'review', 'smoke', 'smoke-manifest.json'],
       ['.pd', 'review', 'smoke', 'human-review.json'],
@@ -873,9 +878,13 @@ export function buildDispatchPrompt(request, envIn) {
     }
     if (packParts.length) {
       reviewPack = `\n## 审读包与预算证据（验收 DoD 可核对输入，已全文内嵌，禁止再读文件）\n`
-        + `下列文件即为验收契约提到的 .pd/review/ 审读包、冒烟证据与预算报告的全部可核对内容；`
+        + `下列文件即为验收契约提到的 .pd/review/ 审读包、冒烟证据、批准台账与预算报告的全部可核对内容；`
         + `渲染冒烟 DoD（含无视觉模型环境条款）与预算核对（estimate.json/check_budget.json）`
-        + `均以此为唯一依据，不得以「载荷未含」判 missing-evidence。\n${packParts.join('\n\n')}`;
+        + `均以此为唯一依据，不得以「载荷未含」判 missing-evidence。`
+        + `\n关于桥接/扩写：\`.pd/approvals.json\` 里 status=active 的条目就是真人已批准的登记，`
+        + `source-map 中 action=BRIDGE/EXTEND（或 status=BRIDGED/PENDING_APPROVAL）的节点凡能在该台账中找到`
+        + `同 scope（或 scope 为空表示全项目）的 active 批准，即为合规，不得再判 bridge-approval-unverified；`
+        + `只有台账中不存在对应 active 条目时才算未批准。\n${packParts.join('\n\n')}`;
     }
   }
 

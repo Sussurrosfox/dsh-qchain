@@ -98,6 +98,43 @@ class TestDisplayCrowding(unittest.TestCase):
         self.assertEqual(route.repair_kind, "agent")
         self.assertEqual(route.repair_target, issues.SECTION)
 
+    # ---- V 修复：align/gather 等多行显示环境必须按“行”判定 ----
+    def test_t07_align_row_with_two_long_groups_flagged(self):
+        """align* 的同一行并列两组长选项 → 报（3.1.1 sec1 q1(2) 现场形态）。"""
+        text = (
+            "\\begin{align*}\n"
+            "\\bm u+\\bm v&=\\fillin[(-2,7,0)]{2.4cm}[(-2,7,1)/(-2,7,0)/(2,7,0)],\\qquad\n"
+            "\\lambda\\bm u+\\mu\\bm v&=\\fillin[\\lambda\\xi_1+\\mu\\xi_2]{2.2cm}"
+            "[\\lambda\\xi_1\\xi_2/\\xi_1+\\xi_2/\\lambda\\xi_1+\\mu\\xi_2],\\\\\n"
+            "\\lambda\\bm u&=\\fillin[\\lambda\\xi_1+\\mu\\xi_2]{2.2cm}"
+            "[\\lambda\\xi_1\\xi_2/\\xi_1+\\xi_2/\\lambda\\xi_1+\\mu\\xi_2].\n"
+            "\\end{align*}\n"
+        )
+        problems = crowding(text)
+        self.assertEqual(len(problems), 1, problems)
+
+    def test_t08_align_groups_on_different_rows_not_flagged(self):
+        """align 两行各一组（合计字符再多）→ 不报，避免误伤正常分行排版。"""
+        text = (
+            "\\begin{align}\n"
+            "a&=\\fillin[(1,2)]{2.4cm}[(1,2)/(1,3)/(2,3)],\\\\\n"
+            "b&=\\fillin[(4,5)]{2.4cm}[(4,5)/(4,6)/(5,6)].\n"
+            "\\end{align}\n"
+        )
+        self.assertEqual(crowding(text), [])
+
+    def test_t09_gather_env_flagged_and_line_points_at_row(self):
+        text = (
+            "% 前言\n"
+            "\\begin{gather*}\n"
+            "x=\\fillin[(1,2,3)]{2.4cm}[(1,2,3)/(1,3,4)/(2,3,4)]\\quad "
+            "y=\\fillin[(4,5,6)]{2.4cm}[(4,5,6)/(4,6,7)/(5,6,7)]\n"
+            "\\end{gather*}\n"
+        )
+        problems = crowding(text)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("secX.tex:3:", problems[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
