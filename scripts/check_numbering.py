@@ -118,6 +118,18 @@ DISPLAY_CROWDED_MIN_FILLINS = 2
 LIST_ENVS = ("enumerate", "itemize", "description", "choices", "tasks",
              "probchain")
 
+# 节序号（AA）：切片是**分头撰写**的，每片自己写 `\section*{II …}`，装配后
+# 节序号完全靠作者自觉；既有门禁只校验切片装配完整性（编号不冲突、顺序一致），
+# 从不校验「节序号本身」是否连续唯一。3.1.1 实测事故：sec3 的返修把节号从
+# III 改成 IV 修重号，却与 sec4 的 IV 撞车，交付件出现 I→II→III→IV→IV，
+# 而 check_numbering/check_scope/check_semantic 全绿放行（只能靠验收员肉眼发现）。
+# 这里把节序号纳入确定性门禁：同一样式（罗马或阿拉伯）必须从 1 起严格连续。
+RE_SECTION_TITLE = re.compile(r"\\section\*?\s*\{([^{}]*)\}")
+RE_SECTION_NUMBER = re.compile(r"^\s*([IVXLCDM]+|\d+)(?=[\s~\\}）)、.．·:：]|$)")
+ROMAN_VALUES = (("M", 1000), ("CM", 900), ("D", 500), ("CD", 400),
+                ("C", 100), ("XC", 90), ("L", 50), ("XL", 40),
+                ("X", 10), ("IX", 9), ("V", 5), ("IV", 4), ("I", 1))
+
 
 def strip_comment(line):
     r"""去掉行内注释；\% 是转义字符，不作为注释起点。"""
@@ -453,6 +465,112 @@ def check_math_delims_balanced(name, text, problems):
         "%s: 行内公式 $ 定界符不配对（全文件未转义 $ 共 %d 个，为奇数），"
         "可疑行为第 %s 行；请补写或删去多余的 $（常见于 \\item 行内公式末尾"
         "多打一个 $）" % (name, len(dollars), hint))
+
+
+def int_to_roman(value):
+    out = []
+    for sym, val in ROMAN_VALUES:
+        while value >= val:
+            out.append(sym)
+            value -= val
+    return "".join(out)
+
+
+def roman_to_int(text):
+    """罗马数字转整数；非**规范写法**返回 None。
+
+    规范写法校验用「贪心转换 + 回写比对」：IIII 贪心算得 4，但规范写法是 IV，
+    回写不一致即判非法——否则 IIII 会被当成第 4 节而与 IV 静默等价。
+    """
+    s = (text or "").upper()
+    if not s or any(ch not in "IVXLCDM" for ch in s):
+        return None
+    total = 0
+    i = 0
+    for sym, val in ROMAN_VALUES:
+        while s.startswith(sym, i):
+            total += val
+            i += len(sym)
+    if i != len(s) or total <= 0 or int_to_roman(total) != s:
+        return None
+    return total
+
+
+def read_section_title(workdir, name):
+    """读切片的首个 \\section 标题 → (原文标题, 行号, 序号原文, 序号数值)。"""
+    path = os.path.join(workdir, name)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    lines = [strip_comment(ln).rstrip("\n") for ln in raw.splitlines()]
+    for idx, line in enumerate(lines):
+        m = RE_SECTION_TITLE.search(line)
+        if not m:
+            continue
+        title = m.group(1).strip()
+        num = RE_SECTION_NUMBER.match(title)
+        if not num:
+            return {"file": name, "line": idx + 1, "title": title,
+                    "token": None, "value": None}
+        token = num.group(1)
+        value = int(token) if token.isdigit() else roman_to_int(token)
+        if token.isdigit() is False and value is None:
+            # 形如 IVX 的伪罗马数字：按非法处理
+            value = None
+        return {"file": name, "line": idx + 1, "title": title,
+                "token": token, "value": value}
+    return None
+
+
+def check_section_numbers(workdir, files, problems, warnings):
+    """AA：节序号必须从 1 起严格连续（罗马/阿拉伯任一样式，全篇统一）。
+
+    只报**确定性**缺陷：缺序号、序号无法解析、样式混用、重复或跳号。
+    节标题用自然语言（不写序号）时无法机械推断，降级为警告。
+    """
+    found = []
+    for name in files:
+        info = read_section_title(workdir, name)
+        if info is None:
+            warnings.append("%s: 未找到 \\section 标题" % name)
+            continue
+        found.append(info)
+    if len(found) < 2:
+        return
+    missing = [f for f in found if f["value"] is None]
+    if missing:
+        problems.append(
+            "节序号无法机械核对（%s）：每个切片必须在 \\section 标题开头写出"
+            "节序号（罗马 I/II/III 或阿拉伯 1/2/3），否则装配后可能出现重号"
+            % ", ".join("%s:%d「%s」" % (f["file"], f["line"], f["title"][:24])
+                        for f in missing))
+        return
+    styles = {"roman" if not f["token"].isdigit() else "arabic" for f in found}
+    if len(styles) > 1:
+        problems.append(
+            "节序号样式混用（罗马/阿拉伯）：%s"
+            % ", ".join("%s→%s" % (f["file"], f["token"]) for f in found))
+        return
+    values = [f["value"] for f in found]
+    expected = list(range(1, len(values) + 1))
+    if values == expected:
+        return
+    dup = sorted({v for v in values if values.count(v) > 1})
+    detail = ", ".join("%s:%d「%s」= %d"
+                       % (f["file"], f["line"], f["title"][:28], f["value"])
+                       for f in found)
+    if dup:
+        problems.append(
+            "节序号重复：%s 被多个切片占用（期望 %s）。装配后学生版会出现"
+            "重号，与目录/交叉引用口径冲突。—— %s"
+            % ("、".join(str(d) for d in dup),
+               "、".join(str(e) for e in expected), detail))
+    else:
+        problems.append(
+            "节序号不连续（期望 %s）：%s"
+            % ("、".join(str(e) for e in expected), detail))
 
 
 def check_file(workdir, name, problems, warnings, qid_seen):
@@ -850,6 +968,9 @@ def main():
     _inc_seen = set()
     for name in files:
         _scan_included_forbidden(workdir, name, _inc_seen, problems)
+
+    # AA：节序号连续性（装配后重号的唯一定量防线）
+    check_section_numbers(workdir, files, problems, warnings)
 
     report["status"] = "fail" if problems else "pass"
     report["evidence"]["qid_count"] = len(qid_seen)

@@ -59,6 +59,16 @@ REROUTE_TARGETS: Tuple[str, ...] = (
     "repair_deterministic",
 )
 
+# 交付后勘误的重开通道（问题 6，2026-11-20 事故）：
+# 图跑到 T4_DELIVERED 后不再自行推进，而任何一次交付后内容修正都会让
+# check_semantic / check_agent_audit / check_provenance 判「证据与盘面不符」
+# （设计如此：旧审读不得因文件存在而复用）。此时 recover 原本一律要求
+# stage == HALTED，导致合法勘误被彻底堵死——只剩「人工绕过门禁」一条烂路。
+# 因此对终态开放**唯一的** retry_gate 重跑门禁：不改内容、不改预算，
+# 只把图拨回 T3_CHECKS_PENDING 让门禁重新取证（promoted 同步归零，
+# 交付节点才会重新发布而不是幂等跳过）。其余动作仍要求 HALTED。
+REOPEN_STAGES: Tuple[str, ...] = ("T4_DELIVERED",)
+
 
 class RecoveryError(RuntimeError):
     """恢复请求本身非法或被拒绝（未动任何状态）。"""
@@ -362,6 +372,19 @@ def _patch_for(action: str, *, self_dir: str, target: Optional[str],
     # retry_gate
     patch = dict(clear)
     patch.update({"stage": "T3_CHECKS_PENDING", "pending_dispatch": None})
+    # 交付后勘误重开（问题 6）：终态没有 halt_payload，也没有待撤派发单，
+    # 唯一必须归零的是 promoted——交付节点靠它判「已发布」而幂等跳过，
+    # 不归零就会拿着旧 release 直接结束，勘误根本进不了产物。
+    before_stage = str(halt_state.get("stage") or "")
+    if before_stage in REOPEN_STAGES:
+        patch.update({
+            "promoted": False,
+            "deliver_error": None,
+            "history": list(halt_state.get("history") or []) + [
+                "Recovery: 交付后勘误重开（%s → T3_CHECKS_PENDING，"
+                "promoted 归零，须重新过门禁与交付）" % before_stage,
+            ],
+        })
     # WP-9（fix-plan-20261119，恢复丢单退款）：retry_gate 同样会清空挂起
     # 单——丢弃的派发单若带返修预留，按 dropped_by_recovery 作废退款。
     void_patch, _void_info = _void_pending_reservation(halt_state)
@@ -451,10 +474,16 @@ def recover(self_dir: str, *, action: str, approved_by: str,
     if not snap or not snap.values:
         raise RecoveryError("读不到 thread %s 的检查点状态" % thread_id)
     state = dict(snap.values)
-    if str(state.get("stage") or "") != "HALTED" and not dry_run:
-        raise RecoveryError(
-            "当前 stage=%s 不是 HALTED，拒绝恢复（避免动运行中的图）"
-            % state.get("stage"))
+    stage_now = str(state.get("stage") or "")
+    reopened_from_terminal = False
+    if stage_now != "HALTED" and not dry_run:
+        # 终态重开（问题 6）：只对 retry_gate 开放，且仅限交付完成后的阶段。
+        if action == "retry_gate" and stage_now in REOPEN_STAGES:
+            reopened_from_terminal = True
+        else:
+            raise RecoveryError(
+                "当前 stage=%s 不是 HALTED，拒绝恢复（避免动运行中的图；"
+                "交付后勘误请用 --action retry_gate）" % stage_now)
 
     as_node, patch = _patch_for(
         action, self_dir=self_dir, target=target, dispatch_id=dispatch_id,
@@ -470,6 +499,7 @@ def recover(self_dir: str, *, action: str, approved_by: str,
         "db_path": db_path,
         "before_checkpoint_id": snap.config["configurable"].get("checkpoint_id"),
         "before_stage": state.get("stage"),
+        "reopened_from_terminal": reopened_from_terminal,
         "as_node": as_node,
         "patch": patch,
         "dry_run": bool(dry_run),

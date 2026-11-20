@@ -16,6 +16,9 @@ REC-10  relax_budget 同步 intent_contract 通道（WP-1，2026-11-19 事故回
         旧坏 patch 留下的 checkpoint-契约漂移可用同一条命令解卡
 REC-11  abandon_dispatch 经 _pending_dispatch_id 归一 dict 形挂起单（WP-2）；
         retry_gate 台账补记被丢弃的 dispatch_id（内存 + 磁盘皆可审计）
+REC-12  交付后勘误重开（问题 6）：stage=T4_DELIVERED 时 retry_gate 被放行、
+        promoted 归零、stage 拨回 T3_CHECKS_PENDING、台账记
+        reopened_from_terminal；同一终态下其它动作仍被拒（不开自由改道）
 
 用真实 SqliteSaver + 临时 sqlite；不启动完整流水线、不派 Agent。
 """
@@ -393,6 +396,33 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(on_disk["dropped_dispatch_id"],
                          "dsp-repair-sec2-6946f715d1")
         self.assertIsNone(self._state().get("pending_dispatch"))
+
+    # -- REC-12 ----------------------------------------------------------
+    def test_delivered_stage_allows_retry_gate_reopen(self):
+        """交付后勘误：终态 retry_gate 放行，promoted 归零，台账留痕。"""
+        self._seed({"stage": "T4_DELIVERED", "routing_action": "PROCEED",
+                    "error_message": None, "pending_dispatch": None,
+                    "promoted": True, "history": ["T4: 学案已发布"]})
+        led = self._recover(action="retry_gate",
+                            reason="交付后勘误：sec4 节序号重复，重跑门禁重新取证")
+        self.assertTrue(led["applied"])
+        self.assertTrue(led["reopened_from_terminal"])
+        self.assertEqual(led["before_stage"], "T4_DELIVERED")
+        st = self._state()
+        self.assertEqual(st.get("stage"), "T3_CHECKS_PENDING")
+        self.assertFalse(st.get("promoted"))
+        self.assertIsNone(st.get("error_message"))
+        self.assertTrue(any("交付后勘误重开" in h for h in st.get("history") or []))
+
+    def test_delivered_stage_still_refuses_other_actions(self):
+        """只有 retry_gate 能重开终态——不给自由改道开后门。"""
+        self._seed({"stage": "T4_DELIVERED", "routing_action": "PROCEED",
+                    "error_message": None, "pending_dispatch": None,
+                    "promoted": True})
+        with self.assertRaises(rec.RecoveryError) as ctx:
+            self._recover(action="reroute_to", target="t2_submit_and_check_sections")
+        self.assertIn("不是 HALTED", str(ctx.exception))
+        self.assertEqual(self._state().get("stage"), "T4_DELIVERED")
 
 
 if __name__ == "__main__":

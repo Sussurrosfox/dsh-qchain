@@ -523,7 +523,27 @@ def node_t4_promote_and_deliver(state: ShrinkCoursewareState) -> Dict[str, Any]:
                 os.environ.pop("QCHAIN_ALLOW_SKIP_HTML_SMOKE", None)
             else:
                 os.environ["QCHAIN_ALLOW_SKIP_HTML_SMOKE"] = _prev_skip_env
-    history.append(f"T4: deliver.py 汇总门禁执行 (退出 {code}): {(out or err).strip()[:200]}")
+    # 定位口径修正（问题 7，2026-11-20 事故）：旧实现在这里只把输出的**头部**
+    # 200 字符写进 history，而 deliver.py 的阻断结论永远印在**尾部**（先打
+    # 一串门禁进度，最后才说哪一项拦下了交付）。结果 HALT 现场只剩
+    # "[deliver] [记录] --html-smoke-mode=auto：…" 这种开场白，真因彻底丢失，
+    # 同一节点反复 resume 也看不出区别。改为：完整 stdout/stderr 落盘
+    # .pd/reports/deliver-last.log（留证可查），history 与 error_message 记尾部。
+    _tail = ((out or "") + (("\n[stderr]\n" + err) if err else "")).strip()
+    _log_rel = os.path.join(".pd", "reports", "deliver-last.log")
+    _log_abs = os.path.join(self_dir, _log_rel)
+    try:
+        os.makedirs(os.path.dirname(_log_abs), exist_ok=True)
+        with open(_log_abs, "w", encoding="utf-8") as fh:
+            fh.write(_tail)
+    except OSError:
+        _log_rel = ""
+    _tail_short = _tail[-600:] if _tail else ""
+    history.append(
+        "T4: deliver.py 汇总门禁执行 (退出 %d): %s"
+        % (code, _tail_short.replace("\n", " ⏎ ") if _tail_short else "（无输出）"))
+    if _log_rel:
+        history.append("T4: deliver.py 完整输出已落盘 %s" % _log_rel.replace(os.sep, "/"))
 
     manifest_path = os.path.join(self_dir, "release", "manifest.json")
     manifest_data = None
@@ -551,7 +571,9 @@ def node_t4_promote_and_deliver(state: ShrinkCoursewareState) -> Dict[str, Any]:
             "promoted": False,
             "stage": "HALTED",
             "routing_action": "HALT",
-            "error_message": f"最终交付门禁未通过 (退出 {code})",
+            "error_message": ("最终交付门禁未通过 (退出 %d): %s"
+                              % (code, (_tail_short or "（deliver.py 无输出，"
+                                         "详见 .pd/reports/deliver-last.log）")[-400:])),
             "history": history
         }
 
