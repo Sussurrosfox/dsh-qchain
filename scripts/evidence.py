@@ -29,13 +29,23 @@ F07 追加（材料/验收/疑似项证据，均为纯函数）：
   build_materials_index(project)  由材料包整理 materials.json 机器索引
   validate_material_chain(...) 材料链五核对（机械一致性，不证明真实性）
   validate_acceptance_json(...)  验收 JSON 记录一致性核对
+  classify_junk_record(...)   占位废件判定（WP-5）：字面 "{...}"/
+                               "{...md...}"/"<content>" 模板、纯空白、
+                               明显过小且缺必备键等瞬态废件形态 →
+                               结构化原因；与"格式坏"明确区分
+  scan_acceptance_junk(...)   扫描 .pd/acceptance/ 各 scope 记录与
+                               chapter.json 原文的占位废件 →
+                               (junk_map, clean_scopes)
   validate_review_notes(...)   疑似项复核记录与当前报告/PDF 绑定核对
 """
 import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from html.parser import HTMLParser
 
@@ -70,6 +80,61 @@ def sha256_bytes(data):
     if data is None:
         return None
     return hashlib.sha256(data).hexdigest()
+
+
+def normalize_pdf_text(text):
+    """PDF 抽取文本的规范化：行内连续空白压成一个空格、去尾部空行。
+
+    只抹平排版造成的空白差异，不动任何字符（标点、汉字、公式符号原样保留），
+    因此「规范化后仍不同」= 学生可见内容真的不同。
+    """
+    lines = [re.sub(r"[ \t\u3000]+", " ", ln).rstrip() for ln in (text or "").splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+def pdf_content_digest(path, timeout=120):
+    """PDF 的**学生可见内容身份**：抽取文本 → 规范化 → sha256。
+
+    为什么需要（2026-11-21 事故，与 A24 的 HTML 侧同构）：
+      `student_pdf_sha256` 是**字节**摘要，而 PDF 字节里混着与教学内容无关的
+      编译期因子——`\\today` 之类的时间宏、xdvipdfmx 写入的 /CreationDate 与
+      trailer /ID。同一份源在**另一天**编译，字节必变、内容一字未变，于是
+      「验收记录绑定的哈希与当前构建不一致」把所有教学验收判成过期，
+      逼着整链重做 T4——这就是「交付后改一个字要整链重跑」的真身。
+      教学验收审的是学生看到的内容，所以绑定必须落在内容身份上。
+
+    返回 None：文件不存在或无 `pdftotext`（调用方回退到字节口径，保持严格）。
+    纯读，不改任何文件。
+    """
+    if not path or not os.path.isfile(path):
+        return None
+    exe = shutil.which("pdftotext")
+    if not exe:
+        return None
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(suffix=".txt", prefix="qc-pdftxt-")
+        os.close(fd)
+        proc = subprocess.run([exe, "-layout", "-enc", "UTF-8", path, tmp],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout)
+        if proc.returncode != 0:
+            return None
+        with open(tmp, "rb") as f:
+            raw = f.read()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    text = raw.decode("utf-8", "replace")
+    return sha256_bytes(normalize_pdf_text(text).encode("utf-8"))
+
 
 
 def _strip_comments(text):
@@ -432,6 +497,12 @@ ANSWER_REGION_CLASSES = ("qc-options", "qc-reveal")
 #: A24：验收记录里「学生版 HTML 内容身份」的字段名。
 HTML_CONTENT_FIELD = "student_html_content_digest"
 
+#: 2026-11-21：验收记录里「学生版 PDF 内容身份」的字段名（与 HTML 侧同构）。
+#: 字节摘要（student_pdf_sha256）只作审计证据；验收时效以内容身份为准，
+#: 因为 PDF 字节里混着编译期因子（\today、/CreationDate、trailer /ID），
+#: 换一天重编译就会让「源没动过」的验收被判过期。
+PDF_CONTENT_FIELD = "student_pdf_content_digest"
+
 
 def html_student_content_digest(path):
     """学生版 HTML 的**内容**摘要：卡片 ID 序列 + 每张卡的可见文本（A24）。
@@ -724,9 +795,34 @@ def _issue_lifecycle_problems(issues, scope, required=None):
     return problems
 
 
+def _pdf_byte_drift_verdict(scope, recorded_content, current_content,
+                            warnings=None):
+    """PDF 字节摘要与当前构建不一致时的判定（v1 / v2 共用同一口径）。
+
+    2026-11-21 设计级隐患：PDF 字节里混着编译期因子（切片作者行的 ``\\today``
+    渲染出的日期、xdvipdfmx 的 ``/CreationDate``、trailer ``/ID``）。同一份源
+    换一天重编译，字节必变、学生看到的字一个没变，却把整份教学验收判成过期，
+    逼着整链重跑 T4（真实事故：交付后只改 sec4 一个字）。
+
+    判据 = 审读当时登记的 PDF **内容身份**（学生可见文本抽取摘要）：
+      - 与当前内容身份一致 → 只记 warning，验收维持有效，返回 None；
+      - 内容身份不一致，或根本没登记（无法区分编译漂移与内容漂移）→ 硬失败，
+        返回 problem 文案（fail-close：不许因为「没记」就默认放行）。
+    """
+    if current_content and recorded_content and recorded_content == current_content:
+        if warnings is not None:
+            warnings.append(
+                "验收记录 %s 绑定的 student.pdf 字节哈希已变，但学生可见内容一致"
+                "（编译期时间戳/\\today 之类），验收维持有效" % scope)
+        return None
+    return ("验收记录 %s 绑定的 student.pdf 哈希与当前构建不一致（内容身份 %s）"
+            % (scope, "也未登记" if not recorded_content else "已改变"))
+
+
 def _validate_acceptance_v2(rec, current_digest=None, student_pdf_sha=None,
                             student_html_sha=None,
-                            student_html_content_sha=None, warnings=None):
+                            student_html_content_sha=None, warnings=None,
+                            student_pdf_content_sha=None):
     """校验合并终审投影的验收证据（v2）。
 
     与 v1 的差别只有「证据从哪来」：v1 是审读员直接写的盲审记录，v2 是宿主从
@@ -878,8 +974,12 @@ def _validate_acceptance_v2(rec, current_digest=None, student_pdf_sha=None,
         if student_pdf_sha is not None:
             bound = delivery_digests.get("student.pdf") or rec.get("student_pdf_sha256")
             if bound and bound != student_pdf_sha:
-                problems.append("验收记录 %s 绑定的 student.pdf 哈希与当前构建不一致"
-                                % scope)
+                recorded = (content_digests.get(PDF_CONTENT_FIELD)
+                            or rec.get(PDF_CONTENT_FIELD))
+                verdict = _pdf_byte_drift_verdict(
+                    scope, recorded, student_pdf_content_sha, warnings)
+                if verdict:
+                    problems.append(verdict)
         if student_html_sha is not None:
             bound = (delivery_digests.get("student.html")
                      or rec.get("student_html_sha256"))
@@ -951,9 +1051,225 @@ def _delivery_digests(rec, review=False):
     return {}
 
 
+# ---------------------------------------------------------------------------
+# WP-5：占位废件判定（瞬态失败通道）
+#
+# 事故实录：T4 验收子 Agent 曾把验收记录写成 5 字节 "{...}"、16 字节
+# "   <content>\n   "、10 字节 "{...md...}" 的字面占位垃圾；派发台账照样
+# status=ok，fan-in 解析失败后 node_t4_verify_acceptance 把它当一轮重新
+# 派发，白烧 acceptance_rounds 熔断轮次。废件本质是子 Agent 瞬态失败
+# （类似空输出 content_error），应走瞬态重试，不应烧验收轮次——判定入口
+# 收敛在本节，供 delivery_nodes 调用。判废只看「形态」，不看结论对错：
+# 格式坏但内容真实（≥阈值、有结构）的记录仍走原 PARSE_ERROR / 绑定校验
+# 通道，绝不判废件。
+# ---------------------------------------------------------------------------
+
+#: 占位废件疑点阈值（字节）：验收 json / md 记录小于该值即为疑点，
+#: 结合必备键缺失（json）或结构标记缺失（md）判废。
+JUNK_SUSPECT_BYTES = 200
+
+#: 事故实录中的字面占位形态（去空白后精确等于其一 → literal_placeholder）。
+_JUNK_LITERALS = frozenset({
+    "{...}", "{...md...}", "<content>", "</content>", "<placeholder>",
+    "{placeholder}", "TODO", "FIXME", "占位", "待补充",
+})
+
+#: 占位 token 串（去空白后整串由这些 token 拼成 → 废件模板形态）。
+_JUNK_TOKEN_RE = re.compile(
+    r"^(?:\{\.{2,}\}|\{\.{2,}md\.{2,}\}|</?content>|<placeholder>"
+    r"|\{placeholder\}|TODO|FIXME|占位|待补|待补充|%s|%d|\.{3,}|…)+$",
+    re.IGNORECASE,
+)
+
+#: markdown 结构标记（标题/列表/表格行首）：tiny md 缺全部结构标记才判废。
+_MD_STRUCTURE_RE = re.compile(
+    r"^(?:#{1,6}[ \t]|[-*+][ \t]|\d+\.[ \t]|\|)", re.MULTILINE)
+
+#: stage1/stage2_record 的占位值白名单（键齐全但过程记录为空/占位）。
+_JUNK_VALUE_TRIVIAL = ("", ".", "..", "...", "…", "TODO", "FIXME",
+                       "占位", "待补", "待补充", "N/A", "n/a", "-")
+
+
+def looks_like_placeholder(text):
+    """整文件级占位模板判定（json/md 通用布尔便捷入口）。
+
+    纯空白 / 空文件 / 去空白后恰由已知占位 token 拼成 → True；
+    其余一律 False（保守：宁可漏判废件，不可误伤真实记录）。
+    """
+    if text is None:
+        return True
+    if not isinstance(text, str):
+        return False
+    squeezed = re.sub(r"\s+", "", text)
+    if not squeezed:
+        return True
+    return bool(_JUNK_TOKEN_RE.match(squeezed))
+
+
+def _junk_form(raw):
+    """raw 去空白后命中占位 token 串 → (code, squeezed)；否则 None。"""
+    squeezed = re.sub(r"\s+", "", raw)
+    if not squeezed:
+        return ("whitespace_only", squeezed)
+    if _JUNK_TOKEN_RE.match(squeezed):
+        code = "literal_placeholder" if squeezed in _JUNK_LITERALS \
+            else "template_placeholder"
+        return (code, squeezed)
+    return None
+
+
+def _classify_junk_dict(rec):
+    """已解析为 dict 的记录：tiny 缺必备键 / stage 过程记录占位值判废。"""
+    if "review_kind" in rec:
+        required = _ACCEPTANCE_V2_REQUIRED
+    else:
+        required = _ACCEPTANCE_REQUIRED
+    missing = [k for k in required if k not in rec]
+    blob = json.dumps(rec, ensure_ascii=False, sort_keys=True)
+    size = len(blob.encode("utf-8"))
+    if missing:
+        if size < JUNK_SUSPECT_BYTES:
+            return {
+                "code": "tiny_missing_keys",
+                "detail": "记录仅 %d 字节且缺必备键: %s"
+                          % (size, ",".join(missing[:6])),
+            }
+        return None  # 键缺失是格式问题，交给 validate_acceptance_json
+    # 键齐全但 v1 过程记录是占位值（stage1/stage2 只有省略号/TODO/占位；
+    # v2 无此字段，不检查——fan-in 的 _EMPTY_STAGE_RECORD 是真实句子）
+    if "review_kind" not in rec and "stage1_record" in rec:
+        stages = [str(rec.get("stage1_record") or "").strip(),
+                  str(rec.get("stage2_record") or "").strip()]
+        if all(s in _JUNK_VALUE_TRIVIAL for s in stages):
+            return {
+                "code": "placeholder_values",
+                "detail": "stage1/stage2_record 为占位值: %r" % (stages,),
+            }
+    return None
+
+
+def classify_junk_record(source, kind="json"):
+    """占位废件判定（WP-5）：非废件返回 None，废件返回结构化原因。
+
+    ``source``：验收记录文件原文（str），或已解析的记录 dict；
+    ``kind``：``"json"``（.pd/acceptance/<scope>.json / chapter.json）
+    或 ``"md"``（<scope>-source-vs-output.md）。
+
+    返回 ``{"code": ..., "detail": ...}``，code 闭集：
+      - ``whitespace_only``      纯空白 / 空文件（子 Agent 没写内容）；
+      - ``literal_placeholder`` 去空白后恰为已知字面占位形态
+                                 （"{...}"、"{...md...}"、"<content>" 等）；
+      - ``template_placeholder`` 由占位 token 拼接的模板串；
+      - ``not_object``          json 能解析但根节点不是对象；
+      - ``tiny_unparsable``     < JUNK_SUSPECT_BYTES 字节且解析失败；
+      - ``tiny_missing_keys``   < JUNK_SUSPECT_BYTES 字节且缺必备键；
+      - ``tiny_no_structure``   < JUNK_SUSPECT_BYTES 字节且 md 无任何
+                                 结构标记（标题/列表/表格）；
+      - ``placeholder_values``  v1 键齐全但 stage1/stage2_record 为占位值。
+
+    与"格式坏"的边界（刻意保守，只收瞬态占位形态）：
+      - json 解析失败但 ≥ 阈值 → None（真实内容写坏格式，走原
+        PARSE_ERROR 通道）；
+      - dict 缺必备键但 ≥ 阈值 → None（交给 validate_acceptance_json）；
+      - md 无结构但 ≥ 阈值 → None。
+    """
+    if kind not in ("json", "md"):
+        raise ValueError("kind 必须是 json 或 md: %r" % (kind,))
+    if isinstance(source, dict):
+        return _classify_junk_dict(source)
+    if source is None:
+        return {"code": "whitespace_only", "detail": "记录为空（无内容）"}
+    if not isinstance(source, str):
+        return None
+    size = len(source.encode("utf-8"))
+    form = _junk_form(source)
+    if form is not None:
+        code, squeezed = form
+        return {"code": code,
+                "detail": "占位模板形态（%d 字节）: %r" % (size, squeezed[:40])}
+    if kind == "md":
+        if size < JUNK_SUSPECT_BYTES and not _MD_STRUCTURE_RE.search(source):
+            return {"code": "tiny_no_structure",
+                    "detail": "md 记录仅 %d 字节且无任何结构标记" % size}
+        return None
+    # kind == "json"
+    try:
+        parsed = json.loads(source)
+    except ValueError:
+        if size < JUNK_SUSPECT_BYTES:
+            return {"code": "tiny_unparsable",
+                    "detail": "json 记录仅 %d 字节且不可解析" % size}
+        return None  # 真实内容写坏格式：走原 PARSE_ERROR 通道
+    if not isinstance(parsed, dict):
+        return {"code": "not_object",
+                "detail": "json 根节点不是对象: %s" % type(parsed).__name__}
+    return _classify_junk_dict(parsed)
+
+
+def scan_acceptance_junk(self_dir, scopes, chapter_source=None):
+    """扫描验收记录的占位废件（WP-5）。
+
+    检查 ``.pd/acceptance/`` 下 ``<scope>.json`` 与
+    ``<scope>-source-vs-output.md``（scopes 逐个），以及调用方传入的
+    chapter.json 原文 ``chapter_source``（None = 文件缺失，跳过）。
+
+    返回 ``(junk_map, clean_scopes)``：
+      - ``junk_map``：{scope: [{"file": 相对路径, "kind": "json"|"md",
+        "code": ..., "detail": ...}, ...]}；chapter.json 原文废件记在键
+        ``"chapter"`` 下；
+      - ``clean_scopes``：本轮记录真实存在且非废件的 scope 集合
+        （供瞬态重试连败清零；记录缺失的 scope 不进任何一边）。
+
+    语义边界：文件缺失不算废件（那是 missing_artifacts / NEEDS_EVIDENCE
+    语义）；IO 失败按「无法判定」处理，不进 junk_map。
+    """
+    junk_map = {}
+    clean = set()
+    base = os.path.join(self_dir, ".pd", "acceptance")
+    for sec in scopes or []:
+        if not isinstance(sec, str) or not sec:
+            continue
+        rel_json = ".pd/acceptance/%s.json" % sec
+        rel_md = ".pd/acceptance/%s-source-vs-output.md" % sec
+        reasons = []
+        raw_json = None
+        try:
+            with open(os.path.join(base, sec + ".json"),
+                      "r", encoding="utf-8-sig") as f:
+                raw_json = f.read()
+            reason = classify_junk_record(raw_json, kind="json")
+            if reason is not None:
+                reasons.append(dict(reason, file=rel_json, kind="json"))
+        except OSError:
+            raw_json = None
+        try:
+            with open(os.path.join(base, sec + "-source-vs-output.md"),
+                      "r", encoding="utf-8-sig") as f:
+                raw_md = f.read()
+            reason = classify_junk_record(raw_md, kind="md")
+            if reason is not None:
+                reasons.append(dict(reason, file=rel_md, kind="md"))
+        except OSError:
+            pass
+        if reasons:
+            junk_map[sec] = reasons
+        elif raw_json is not None:
+            # .json 真实存在且非废件（md 缺失不判废）：连败清零依据
+            clean.add(sec)
+    if chapter_source is not None:
+        reason = classify_junk_record(chapter_source, kind="json")
+        if reason is not None:
+            junk_map.setdefault("chapter", [dict(
+                reason, file=".pd/acceptance/chapter.json", kind="json")])
+        else:
+            clean.add("chapter")
+    return junk_map, clean
+
+
 def validate_acceptance_json(rec, current_digest=None, student_pdf_sha=None,
                              student_html_sha=None,
-                             student_html_content_sha=None, warnings=None):
+                             student_html_content_sha=None, warnings=None,
+                             student_pdf_content_sha=None):
     """校验 .pd/acceptance/<scope>.json 的记录一致性（不代替实际审读）。
 
     返回问题列表（空 = 通过）。规则：
@@ -981,6 +1297,7 @@ def validate_acceptance_json(rec, current_digest=None, student_pdf_sha=None,
             student_html_sha=student_html_sha,
             student_html_content_sha=student_html_content_sha,
             warnings=warnings,
+            student_pdf_content_sha=student_pdf_content_sha,
         )
     problems = []
     scope = (rec or {}).get("scope", "?")
@@ -1028,8 +1345,13 @@ def validate_acceptance_json(rec, current_digest=None, student_pdf_sha=None,
         if student_pdf_sha is not None:
             bound = delivery_digests.get("student.pdf") or rec.get("student_pdf_sha256")
             if bound and bound != student_pdf_sha:
-                problems.append("验收记录 %s 绑定的 student.pdf 哈希与当前构建"
-                                "不一致" % scope)
+                review_digests = _delivery_digests(rec, review=True)
+                recorded = (review_digests.get(PDF_CONTENT_FIELD)
+                            or rec.get(PDF_CONTENT_FIELD))
+                verdict = _pdf_byte_drift_verdict(
+                    scope, recorded, student_pdf_content_sha, warnings)
+                if verdict:
+                    problems.append(verdict)
         if student_html_sha is not None:
             bound = delivery_digests.get("student.html") or rec.get("student_html_sha256")
             if bound and bound != student_html_sha:

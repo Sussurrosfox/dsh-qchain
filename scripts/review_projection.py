@@ -698,6 +698,12 @@ def project_acceptance(record: Dict[str, Any], review_rel: str, review_sha: str,
         # 构建都因 render_html.py:356 的 GENERATED_AT 而变；判读「字节变了但
         # 学生可见内容没变」时靠它，不让整份教学验收过期。
         evidence.HTML_CONTENT_FIELD: html_content or None,
+        # 2026-11-21：PDF 内容身份（学生可见文本摘要）。字节摘要随编译期
+        # 因子（\today / CreationDate / trailer ID）漂移，验收时效看这一项。
+        evidence.PDF_CONTENT_FIELD: (record.get(evidence.PDF_CONTENT_FIELD)
+                                     or record.get("student_pdf_content_sha")
+                                     or None)
+        if fmt in ("pdf", "both") else None,
         "conclusion": str(section.get("acceptance_conclusion") or ""),
         "reviewer_role": str(record.get("reviewer_role") or ""),
         "issues": issues,

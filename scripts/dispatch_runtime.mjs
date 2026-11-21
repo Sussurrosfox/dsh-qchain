@@ -597,6 +597,10 @@ export function buildDispatchPrompt(request, envIn) {
     // 构建都因 render_html.py:356 的 GENERATED_AT 而变，验收记录须同时登记
     // 它，否则每次重渲染都被判整体过期。
     student_html_content_digest: ctxObj.student_html_content_digest || '',
+    // 2026-11-21：PDF 内容身份（学生可见文本抽取摘要，编译期时间戳无关）。
+    // 验收记录必须与 student_pdf_sha256 一起登记：字节摘要随 \today /
+    // /CreationDate 漂移，只认字节会让「源没动过」的验收被判过期。
+    student_pdf_content_digest: ctxObj.student_pdf_content_digest || '',
   }, null, 2);
   assign('EVIDENCE', baseline);
   assign('VERSION_HASHES', baseline);

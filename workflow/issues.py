@@ -146,6 +146,9 @@ CODE_ROUTES: Dict[str, Route] = {
     "XC_DUP_PREREQ": Route("consistency_prereq", "agent", SECTION),
     # 主标题口径在 config.yaml（不在切片写域内）→ 交环境侧改配置
     "XC_MAIN_TITLE": Route("consistency_title", "environment", ENV_TARGET),
+    # 编译期时间宏（\today 等）虽在切片里，但改成什么日期是运营决定，
+    # 不该让返修专员猜 → 交环境侧（人）定稿；不派 Agent 编日期。
+    "XC_VOLATILE_TIME": Route("consistency_volatile", "environment", ENV_TARGET),
     "XC_OTHER": Route("consistency_generic", "agent", SECTION),
     # 兜底码：编号类问题除装配外一律落在 sec*.tex 内（仍需定位成功，否则 HALT）
     "NUMBERING_OTHER": Route("numbering_generic", "agent", SECTION),

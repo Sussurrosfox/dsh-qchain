@@ -32,11 +32,13 @@
   ```json
   {"schema_version": 2, "scope": "chapter", "reviewed_qids": ["sec1-entry", "..."],
    "content_digest": "<所审版本摘要>", "student_pdf_sha256": "<所审学生版 PDF 哈希>",
+   "student_pdf_content_digest": "<所审学生版 PDF 内容摘要>",
    "conclusion": "PASS | REVISE | NEEDS_EVIDENCE",
    "reviewer_role": "<如实填写验收者角色与独立性依据>",
    "stage1_record": "<阶段一记录要点或文件指针>", "stage2_record": "<阶段二记录要点或文件指针>",
    "issues": []}
   ```
+  `student_pdf_content_digest` 与 `student_pdf_sha256` **必须同时登记**：前者是学生可见文本的内容身份（提示词 `EVIDENCE` 块里已给出），后者是字节摘要。PDF 字节里混着编译期因子（`\today` 渲染出的日期、`/CreationDate`、trailer `/ID`），同一份源换一天重编译字节就变、学生看到的字一个没变。deliver.py 的口径是：**字节变了但内容身份一致 → 只记 warning，验收维持有效；内容身份也变了或根本没登记 → 硬失败**。漏填这一行，将来任何一次无害重编译都会把这一轮的 PASS 判成过期。
   每条 issue 字段固定：`id`、`qid`、`part`、`code`、`evidence`、`status`（`open`/`fixed`/`withdrawn`）、`resolution`、`verified_digest`。口径：**open 的实质问题禁止 PASS**；`fixed` 必须在 `resolution` 写明改后位置并在 `verified_digest` 填复验时的内容摘要；`withdrawn` 必须在 `resolution` 说明误报依据，不得只填"综合考虑"。`reviewer_role` 如实记录（实际验收者是谁、是否满足独立性），不得套话。JSON 只验证记录一致性，不能代替实际审读；内容真实性仍由验收者以正文证据判断。
 - **最终必需范围**：`run.json` 的 `required_acceptance_scopes` 声明最终必需的验收 scope 及各 scope 包含的 qid（如 chapter 覆盖全章 21 个 qid）；deliver 检查必需 scope 未缺失且 PASS 记录的 `reviewed_qids` 覆盖全部必需 qid。入口原型验收另登记为调度阶段记录，绑定当时的原型输入，仅放行后续写作，不替代最终 chapter 验收；缺证据时不得临时删除必需 scope。**验收标准应从"所有原文节点都有独立问题"改为：核心目标在规定分钟内可完成；每个核心方法有可观察证据；证明、反例和依赖闭合；所有非核心内容有明确的自学/参考去处；学生版不靠密集排版隐藏超量**。
 

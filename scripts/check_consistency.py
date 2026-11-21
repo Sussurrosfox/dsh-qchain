@@ -61,6 +61,11 @@ RE_TERM_CARD = re.compile(
 RE_COMMENT_LINE = re.compile(r"(?<!\\)%.*")
 #: 通用框标题（每节都会出现一次，不构成「跨切片两套口径」）：本节结论 / 小结 / 阅读约定 …
 RE_GENERIC_TITLE = re.compile(r"本节|整节|本小节|小结|总结|回顾|阅读约定|结论框")
+#: 编译期求值的时间宏：每次重编译都产出不同字节（PDF /CreationDate、trailer
+#: /ID 另算），而学生看到的「日期」也随之变。切片里写死它们，等于让交付产物
+#: 的身份随编译日期漂移——验收绑定、版本比对、局部重做全部跟着抖。
+#: 2026-11-21 事故：release 与验收记录绑定的 PDF 字节不同，差异只有日期行一行。
+RE_VOLATILE_TIME = re.compile(r"\\(today|year|month|day|time)\b")
 
 ROMAN_VALUES = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
 
@@ -71,6 +76,7 @@ XC_CODES = {
     "XC-03": "XC_DUP_TERM",
     "XC-04": "XC_MAIN_TITLE",
     "XC-05": "XC_DUP_PREREQ",
+    "XC-06": "XC_VOLATILE_TIME",
 }
 RE_XC_PREFIX = re.compile(r"^\[(XC-\d\d)\]")
 
@@ -270,6 +276,23 @@ def check_main_title(workdir, files, texts, warnings):
             % (main_title, subtitle or "(空)", sec_title))
 
 
+def check_volatile_time(files, texts, warnings):
+    """XC-06：切片里出现 \\today / \\year / \\month / \\day / \\time（告警）。
+
+    只告警不阻断：写「授课日期」是合理需求，但要让它显式写死。用编译期宏
+    时，同一份源每次重编译的学生可见文本都变一次，验收记录的 PDF 内容身份
+    必然过期——问题不在门禁误报，而在产物身份本来就不稳定。
+    """
+    for name in files:
+        text = _strip_comments(texts.get(name, ""))
+        for m in RE_VOLATILE_TIME.finditer(text):
+            warnings.append(
+                "[XC-06] %s:%d 使用了编译期时间宏 %s：每次重编译都会改变学生"
+                "可见文本（进而改变 PDF 内容身份），交付产物的验收绑定会随之"
+                "失效。请改写成显式文字（如「2026 年 11 月 21 日」）"
+                % (name, _lineno(text, m.start()), m.group(0)))
+
+
 def run(workdir):
     problems = []
     warnings = []
@@ -288,6 +311,7 @@ def run(workdir):
         check_relative_refs(files, texts, problems)
         check_duplicate_terms(files, texts, warnings)
         check_main_title(workdir, files, texts, warnings)
+        check_volatile_time(files, texts, warnings)
 
     return problems, warnings, files, nums
 

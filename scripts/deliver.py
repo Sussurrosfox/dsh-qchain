@@ -1062,8 +1062,13 @@ def main():
 
     # 计算产物哈希
     pdf_sha = {}
+    pdf_content_sha = {}
     if fmt in ("pdf", "both"):
         pdf_sha = {n: evidence.sha256_file(os.path.join(pdir, n + ".pdf")) for n in ("student", "teacher")}
+        # 2026-11-21：PDF 的**内容**身份（学生可见文本）。字节摘要随编译期
+        # 时间戳/\today 漂移，验收时效以内容身份为准（与 A24 的 HTML 侧同构）。
+        pdf_content_sha = {n: evidence.pdf_content_digest(os.path.join(pdir, n + ".pdf"))
+                           for n in ("student", "teacher")}
 
     html_sha = {}
     if fmt in ("html", "both"):
@@ -1151,6 +1156,7 @@ def main():
                         student_pdf_sha=pdf_sha.get("student") if fmt in ("pdf", "both") else None,
                         student_html_sha=html_sha.get("student") if fmt in ("html", "both") else None,
                         student_html_content_sha=html_content_sha.get("student"),
+                        student_pdf_content_sha=pdf_content_sha.get("student"),
                         warnings=a24_warnings
                     ):
                         accept_blockers.append(p)

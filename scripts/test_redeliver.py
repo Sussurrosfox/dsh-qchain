@@ -523,7 +523,7 @@ class TestMakeReviewPackSmoke(FixtureMixin):
 
         def fake_run(cmd, **kwargs):
             cmd = [str(c) for c in cmd]
-            if cmd and cmd[0].endswith("pdftotext"):
+            if cmd and "pdftotext" in os.path.basename(cmd[0]).lower():
                 return subprocess.CompletedProcess(
                     cmd, 0,
                     stdout="第一节内容\n\x0c===== 第 2 页 =====\n第二节\n"

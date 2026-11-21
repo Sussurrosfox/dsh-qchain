@@ -221,9 +221,17 @@ def _evidence_baseline(
             os.path.join(self_dir, "student.html"))
         if fmt in ("html", "both") else None
     )
+    # 2026-11-21：学生版 PDF 的**内容**身份（抽取文本摘要）。字节摘要混着编译
+    # 期因子（\today、/CreationDate、trailer /ID），换一天重编译就变；随 context
+    # 下发让验收专员登记，fan-in 时用它判读「字节变了但内容没变」。
+    student_pdf_content_sha = (
+        evidence.pdf_content_digest(os.path.join(self_dir, "student.pdf"))
+        if fmt in ("pdf", "both") else None
+    )
     return {
         "content_digest": current_digest,
         "student_pdf_sha": student_pdf_sha,
+        "student_pdf_content_sha": student_pdf_content_sha,
         "student_html_sha": student_html_sha,
         "student_html_content_sha": student_html_content_sha,
         "output_format": fmt,
@@ -922,6 +930,111 @@ def _archived_history(state: ShrinkCoursewareState) -> List[Dict[str, Any]]:
     return dispatch_history
 
 
+def _build_t4_requests(
+    state: ShrinkCoursewareState,
+    self_dir: str,
+    batch_id: str,
+    batch: List[str],
+    cfg: Dict[str, Any],
+    qids_by_sec: Dict[str, List[str]],
+    baseline: Dict[str, Any],
+    *,
+    dry_run: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """构建 T4 验收批派发单（WP-10 内容钉死的探针与写盘共用体）。
+
+    dry_run=True → 纯构建（不写请求文件、不产 history 行），供 pin_batch
+    以候选 batch_id 重建探针对账；探针的 dispatch_id 是随机 uuid，但钉死
+    对账按 scope 键对齐、仅比实质字段（_PIN_REQUEST_FIELDS，不含 id 类），
+    input_digest 载荷亦不含 batch_id → 探针摘要稳定可比。False → 原重建
+    路径（写盘 + 逐 sec history 行），循环体与钉死改造前逐字节同源。
+    """
+    # WP-11 能力预检（Wave-3 Agent F 草案，Lead 应用）：T4 模型路由未声明
+    # vision/image_input → 验收子 Agent 无法读冒烟截图。此时给每张派发单
+    # 烘焙 human-evidence-path 双通道条款，避免无视觉模型一律 NEEDS_EVIDENCE。
+    _t4_route = ((cfg.get("model_map") or {}).get("T4") or {})
+    vision_capable = bool(_t4_route.get("vision") or _t4_route.get("image_input"))
+    requests: List[Dict[str, Any]] = []
+    build_lines: List[str] = []
+    for sec in batch:
+        qids_sec = list(qids_by_sec.get(sec) or [])
+        role_name = reviewer_role(sec)
+        req = build_request(
+            state,
+            stage=f"T4_REVIEW_{sec.upper()}",
+            role=role_name,
+            prompt_file="acceptance_prompt.md",
+            artifacts=[
+                os.path.join(ACCEPTANCE_DIR_REL, f"{sec}.json"),
+                os.path.join(ACCEPTANCE_DIR_REL, f"{sec}-source-vs-output.md"),
+            ],
+            instruction=(
+                f"请以 acceptance-reviewer 身份只读复核 {sec} 的学生可见产物"
+                f"（{sec}.tex 及 .pd/review/ 审读包），覆盖全部 {len(qids_sec)} 个 "
+                f"qid（{', '.join(qids_sec)}），出具 "
+                f".pd/acceptance/{sec}.json 验收记录（PASS/REVISE/NEEDS_EVIDENCE）。"
+                f" 同时按 F3 来源对照职责直接阅读 Phase 0 冻结的原文片段"
+                f"（.pd/source-manifest.json / source-inventory.json 定位），"
+                f"产出 .pd/acceptance/{sec}-source-vs-output.md：逐行列出 "
+                f"source_id、输出位置、动作（PRESERVE/EXPLAIN/BRIDGE/EXTEND）、"
+                f"是否改变命题、是否新增对象与结论；无 source 锚点或 faithful "
+                f"模式未批准 EXTEND 一律判 REVISE。"
+                + ("" if vision_capable else
+                   " 冒烟截图目视复核 DoD：本路由无图像输入，按 "
+                   ".pd/review/smoke/human-review.json（真人逐张记录，Agent 不得"
+                   "代填）+ .pd/review/smoke/machine-check.json（确定性像素分析）"
+                   "双通道判定；两件齐备即可满足 DoD，勿因无图像输入判 "
+                   "NEEDS_EVIDENCE。")
+            ),
+            command=(
+                "只读复核（禁止执行 deliver.py）：阅读冻结产物，将结论与 context 中的 "
+                "content_digest / student_pdf_sha256 / student_pdf_content_digest / "
+                "student_html_sha256 绑定后写入 .pd/acceptance/<sec>.json"
+            ),
+            context={
+                "run_id": state.get("run_id"),
+                "scope": sec,
+                "expected_qids": qids_sec,
+                "content_digest": baseline["content_digest"],
+                "student_pdf_sha256": baseline["student_pdf_sha"],
+                # 2026-11-21：PDF 内容身份（学生可见文本摘要），与字节摘要
+                # 一起登记；否则一次无害重编译就把验收判成过期。
+                "student_pdf_content_digest": baseline.get(
+                    "student_pdf_content_sha"),
+                "student_html_sha256": baseline["student_html_sha"],
+                # A24：HTML 内容身份（渲染层无关），供验收记录登记
+                "student_html_content_digest": baseline.get(
+                    "student_html_content_sha"),
+                "output_format": baseline["output_format"],
+            },
+            scope=sec,
+            batch_id=batch_id,
+            timeout_seconds=cfg["timeout_seconds"],
+            max_retries=cfg["max_retries"],
+            retry_class="transient",
+        )
+        if not vision_capable:
+            # WP-11 能力预检：无视觉路由 → 上下文显式给出双通道证据路径
+            # （acceptance DoD 的 human-evidence-path 兜底，见 prompts/
+            # acceptance_prompt.md L88/L136）。
+            req["context"]["smoke_evidence_channel"] = "human-evidence-path"
+            req["context"]["smoke_human_review_rel"] = ".pd/review/smoke/human-review.json"
+            req["context"]["smoke_machine_check_rel"] = ".pd/review/smoke/machine-check.json"
+        # T4 验收记录是本批次出具的独立审计产物，before 置空确保重推导与对账不误判为 no_change
+        req["before"] = {art: None for art in req.get("artifacts", [])}
+        req["request_ref"] = f"{REQUEST_DIR_REL}/{req['dispatch_id']}.json"
+        req["success_stage"] = "T4_ACCEPTANCE_PENDING"
+        req["success_history"] = f"T4: {sec} 验收记录已由派发池完成"
+        if not dry_run:
+            req_ref = write_request_file(self_dir, req)
+            build_lines.append(
+                f"T4 Review Dispatch: {sec} 已纳入验收批次 {batch_id}"
+                f"（{len(qids_sec)} 个 qid，派发单 {req_ref}）"
+            )
+        requests.append(req)
+    return requests, build_lines
+
+
 def node_t4_plan_review(state: ShrinkCoursewareState) -> Dict[str, Any]:
     """规划 T4 验收 fan-out 批次（每个 scope 一个独立验收专员）。
 
@@ -947,6 +1060,10 @@ def node_t4_plan_review(state: ShrinkCoursewareState) -> Dict[str, Any]:
     expected_total_qids = _expected_total_qids(state, self_dir, qids_by_sec)
 
     cfg = _load_dispatch_config(self_dir, str(state.get("run_scope") or "").strip())
+    # WP-11 能力预检：T4 模型路由是否声明视觉输入（随规划 patch 落盘审计）。
+    _t4_route = ((cfg.get("model_map") or {}).get("T4") or {})
+    reviewer_vision_capable = bool(
+        _t4_route.get("vision") or _t4_route.get("image_input"))
     # 任务6：scope 级复用——内容未变且旧结论 PASS 的节不重复派发
     # （local-review 只收 changed scopes）；章节级上下文（依赖图/编号拓扑/
     # main.tex 装配/跨节引用）变更时全部升级 chapter-review。
@@ -970,67 +1087,43 @@ def node_t4_plan_review(state: ShrinkCoursewareState) -> Dict[str, Any]:
                 % "; ".join(f"{sec}={reason}"
                             for sec, reason in sorted(reuse_reasons.items()))
             )
-    batch_id = f"bat-t4-{uuid.uuid4().hex[:8]}"
+    # WP-10 内容钉死：重建批次前先探既有未派发批次——内容签名一致 → 复用
+    # 既有 batch_id 与盘上派发单（不换 id、不重写请求文件），修复 resume 在
+    # 未派发边界反复重建导致工具侧 STALE_OR_AMBIGUOUS_BATCH 与孤儿 pending
+    # 派发单的事故（bat-t4-452cd385/bat-t4-6b1062c6 双批次重建即本节点事故）；
+    # 签名不一致（输入摘要真变了）→ pin 为 None，走原样重建路径。
+    pin = None
+    if batch:
+        pin = agent_evidence.pin_batch(
+            self_dir,
+            stage="T4",
+            run_id=str(state.get("run_id") or ""),
+            probe_build=lambda bid: _build_t4_requests(
+                state, self_dir, bid, batch, cfg, qids_by_sec, baseline,
+                dry_run=True)[0],
+        )
+    batch_id = (str(pin["batch_id"]) if pin is not None
+                else f"bat-t4-{uuid.uuid4().hex[:8]}")
 
-    requests: List[Dict[str, Any]] = []
-    for sec in batch:
-        qids_sec = list(qids_by_sec.get(sec) or [])
-        role_name = reviewer_role(sec)
-        req = build_request(
-            state,
-            stage=f"T4_REVIEW_{sec.upper()}",
-            role=role_name,
-            prompt_file="acceptance_prompt.md",
-            artifacts=[
-                os.path.join(ACCEPTANCE_DIR_REL, f"{sec}.json"),
-                os.path.join(ACCEPTANCE_DIR_REL, f"{sec}-source-vs-output.md"),
-            ],
-            instruction=(
-                f"请以 acceptance-reviewer 身份只读复核 {sec} 的学生可见产物"
-                f"（{sec}.tex 及 .pd/review/ 审读包），覆盖全部 {len(qids_sec)} 个 "
-                f"qid（{', '.join(qids_sec)}），出具 "
-                f".pd/acceptance/{sec}.json 验收记录（PASS/REVISE/NEEDS_EVIDENCE）。"
-                f" 同时按 F3 来源对照职责直接阅读 Phase 0 冻结的原文片段"
-                f"（.pd/source-manifest.json / source-inventory.json 定位），"
-                f"产出 .pd/acceptance/{sec}-source-vs-output.md：逐行列出 "
-                f"source_id、输出位置、动作（PRESERVE/EXPLAIN/BRIDGE/EXTEND）、"
-                f"是否改变命题、是否新增对象与结论；无 source 锚点或 faithful "
-                f"模式未批准 EXTEND 一律判 REVISE。"
-            ),
-            command=(
-                "只读复核（禁止执行 deliver.py）：阅读冻结产物，将结论与 context 中的 "
-                "content_digest / student_pdf_sha256 / student_html_sha256 绑定后写入 "
-                ".pd/acceptance/<sec>.json"
-            ),
-            context={
-                "run_id": state.get("run_id"),
-                "scope": sec,
-                "expected_qids": qids_sec,
-                "content_digest": baseline["content_digest"],
-                "student_pdf_sha256": baseline["student_pdf_sha"],
-                "student_html_sha256": baseline["student_html_sha"],
-                # A24：HTML 内容身份（渲染层无关），供验收记录登记
-                "student_html_content_digest": baseline.get(
-                    "student_html_content_sha"),
-                "output_format": baseline["output_format"],
-            },
-            scope=sec,
-            batch_id=batch_id,
-            timeout_seconds=cfg["timeout_seconds"],
-            max_retries=cfg["max_retries"],
-            retry_class="transient",
-        )
-        # T4 验收记录是本批次出具的独立审计产物，before 置空确保重推导与对账不误判为 no_change
-        req["before"] = {art: None for art in req.get("artifacts", [])}
-        req["request_ref"] = f"{REQUEST_DIR_REL}/{req['dispatch_id']}.json"
-        req["success_stage"] = "T4_ACCEPTANCE_PENDING"
-        req["success_history"] = f"T4: {sec} 验收记录已由派发池完成"
-        req_ref = write_request_file(self_dir, req)
-        requests.append(req)
-        history.append(
-            f"T4 Review Dispatch: {sec} 已纳入验收批次 {batch_id}"
-            f"（{len(qids_sec)} 个 qid，派发单 {req_ref}）"
-        )
+    if pin is not None:
+        # WP-10 钉死复用：沿用盘上派发单（含既有 dispatch_id，不重建）；
+        # 请求 status 已按证据台账刷新（已完成→completed 痕迹，未完成→pending）。
+        requests = list(pin["requests"])
+        build_lines = [
+            "T4 Review Dispatch: 验收批内容未变，钉死复用既有批次 %s"
+            "（%d 份派发单沿用盘上文件，不重建）" % (batch_id, len(requests))]
+        if pin.get("refreshed"):
+            build_lines.append(
+                "T4 Review Dispatch: 钉死复用按证据台账刷新 %d 份派发单 status"
+                % len(pin["refreshed"]))
+        if pin.get("superseded"):
+            build_lines.append(
+                "T4 Review Dispatch: 同内容历史批次 %s 已标记取代（孤儿派发单"
+                " status 不再误导排障）" % ",".join(pin["superseded"]))
+    else:
+        requests, build_lines = _build_t4_requests(
+            state, self_dir, batch_id, batch, cfg, qids_by_sec, baseline)
+    history.extend(build_lines)
 
     if not batch:
         # 任务6：全部 scope 复用（本轮零派发）——不写派发计划、不过派发门禁
@@ -1131,6 +1224,9 @@ def node_t4_plan_review(state: ShrinkCoursewareState) -> Dict[str, Any]:
             sections=list(batch),
             required_scope_count=plan_disk.get("required_scope_count"),
             dispatch_contract_version=plan_disk.get("dispatch_contract_version"),
+            # WP-10：计划重写后同步刷新索引 plan_digest；内容签名留档供审计。
+            extra={"content_signature": agent_evidence.batch_content_signature(
+                requests)},
         )
         history.append(f"T4 Review Dispatch: 已写批次索引（batch_id={batch_id}）")
     except ValueError as exc:
@@ -1181,6 +1277,8 @@ def node_t4_plan_review(state: ShrinkCoursewareState) -> Dict[str, Any]:
         "pending_dispatch": None,
         "stage": "T4_REVIEW_PENDING",
         "routing_action": "PROCEED",
+        # WP-11：验收子 Agent 视觉能力备案（False 时派发单已烘焙双通道条款）
+        "reviewer_vision_capable": reviewer_vision_capable,
         "dispatch_metrics": {
             "submitted": len(batch),
             "completed": 0,

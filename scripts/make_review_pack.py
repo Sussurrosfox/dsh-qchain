@@ -194,6 +194,9 @@ def main(argv=None):
         "content_digest": digest,  # 兼容字段：验收记录 digest 行引用此值
         "pdf_sha256": {"student": evidence.sha256_file(pdf)},
         "student_pdf_sha256": evidence.sha256_file(pdf),
+        # 2026-11-21：PDF 内容身份（学生可见文本抽取摘要）。审读员据此把
+        # 「字节变了但内容没变」与「内容真变了」区分开；字节摘要只作审计。
+        "student_pdf_content_digest": evidence.pdf_content_digest(pdf),
         "sections": secs,
         "images": images,
         "status": "pass",

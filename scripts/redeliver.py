@@ -131,8 +131,16 @@ def current_digests(self_dir):
             os.path.join(self_dir, n + ".html"))
         for n in ("student", "teacher")
     }
+    # 2026-11-21：PDF 内容身份（学生可见文本摘要）。字节摘要随编译期因子
+    # （\today 渲染的日期、CreationDate、trailer /ID）漂移，重签时与字节
+    # 一起重盖，否则每换一天编译都要再签一次。
+    pdf_content = {
+        n: evidence.pdf_content_digest(os.path.join(self_dir, n + ".pdf"))
+        for n in ("student", "teacher")
+    }
     return {"content_digest": digest, "pdf_sha256": pdf, "html_sha256": html,
-            "html_content_sha256": html_content}
+            "html_content_sha256": html_content,
+            "pdf_content_sha256": pdf_content}
 
 
 # ---------------------------------------------------------------------------
@@ -216,22 +224,33 @@ def realign_review_notes(data, compare_sha, digest, pdf_sha, html_sha,
     return changes, problems
 
 
-def realign_acceptance(rec, digest, pdf_sha, html_sha, html_content_sha=None):
+def realign_acceptance(rec, digest, pdf_sha, html_sha, html_content_sha=None,
+                       pdf_content_sha=None):
     """对齐 acceptance/<scope>.json 的产物绑定（校验点 B）。纯函数。
 
-    高2 守卫同 realign_review_notes：content_digest / student_pdf_sha256 是
-    内容锚，漂移即拒绝自动重签（验收是人工结论，不得静默转移）。
+    高2 守卫同 realign_review_notes：content_digest 是内容锚，漂移即拒绝自动
+    重签（验收是人工结论，不得静默转移）。
     student_html_sha256 字节 + HTML_CONTENT_FIELD 内容身份是渲染层绑定，
     内容锚未漂移时可自动重签。
+    2026-11-21 起 PDF 字节同口径：字节变了但 PDF 内容身份（学生可见文本）
+    与记录登记的 student_pdf_content_digest 一致 → 只是编译期时间戳/\today
+    漂移，可重签；内容身份也变了**或记录根本没登记** → 仍按内容锚漂移拒绝
+    （不许因为「没记」就默认放行）。
     """
     changes, problems = [], []
     anchor_drift = []
+    pdf_drift_resignable = False
     if "content_digest" in rec and rec["content_digest"] != digest:
         anchor_drift.append("content_digest")
     if "student_pdf_sha256" in rec and pdf_sha.get("student") \
             and rec.get("student_pdf_sha256") \
             and rec["student_pdf_sha256"] != pdf_sha["student"]:
-        anchor_drift.append("student_pdf_sha256")
+        recorded_pdf = rec.get(evidence.PDF_CONTENT_FIELD)
+        current_pdf = (pdf_content_sha or {}).get("student")
+        if recorded_pdf and current_pdf and recorded_pdf == current_pdf:
+            pdf_drift_resignable = True
+        else:
+            anchor_drift.append("student_pdf_sha256")
     if anchor_drift:
         problems.append(
             "内容锚已漂移（%s）：验收对象内容真变，自动重签=验收结论转移到"
@@ -242,6 +261,10 @@ def realign_acceptance(rec, digest, pdf_sha, html_sha, html_content_sha=None):
         _set_field(rec, "content_digest", digest, changes)
     if "student_pdf_sha256" in rec and pdf_sha.get("student"):
         _set_field(rec, "student_pdf_sha256", pdf_sha["student"], changes)
+        if pdf_drift_resignable or evidence.PDF_CONTENT_FIELD in rec:
+            current_pdf = (pdf_content_sha or {}).get("student")
+            if current_pdf:
+                _set_field(rec, evidence.PDF_CONTENT_FIELD, current_pdf, changes)
     if "student_html_sha256" in rec and html_sha.get("student"):
         _set_field(rec, "student_html_sha256", html_sha["student"], changes)
         # A24：字节哈希重盖章时一并重盖内容身份。缺失产物（html_sha 为 None）
@@ -315,7 +338,8 @@ def collect_plan(self_dir, digs, compare_sha):
                 _add(rel, lambda d: realign_acceptance(
                     d, digs["content_digest"],
                     digs["pdf_sha256"], digs["html_sha256"],
-                    digs.get("html_content_sha256")))
+                    digs.get("html_content_sha256"),
+                    digs.get("pdf_content_sha256")))
     return entries, problems
 
 
