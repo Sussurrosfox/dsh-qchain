@@ -23,6 +23,7 @@ deliver.py — 题链交付汇总门禁（F08：只有当前完整证据能生�
 退出码: 0=可交付（已原子切换 release）, 1=门禁未通过或待验收, 2=缺少依赖或输入。
 """
 import argparse
+import atexit
 import hashlib
 import json
 import os
@@ -30,6 +31,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 for stream in (sys.stdout, sys.stderr):
@@ -502,6 +504,48 @@ def release_paths(pdir):
 PUBLISH_LOCK_NAME = "deliver.lock"
 PUBLISH_LOCK_TTL_SECONDS = 3600
 
+#: 干跑需要「先跑门禁再原样还原」的编译产物（build.py 会重编 PDF，而 XeLaTeX
+#: 产物含 CreationDate，重编必然换摘要 → 验收记录绑定的 student_pdf_sha256 失效）。
+BUILD_OUTPUT_NAMES = ("student.pdf", "teacher.pdf", "student.html", "teacher.html",
+                      "cards.json")
+
+
+def _snapshot_build_outputs(pdir):
+    """把既有编译产物快照到临时目录；返回 {name: (bak_path, dest_path)}。"""
+    snapshot = {}
+    tmpdir = tempfile.mkdtemp(prefix="qcdry")
+    for name in BUILD_OUTPUT_NAMES:
+        path = os.path.join(pdir, name)
+        if not os.path.isfile(path):
+            continue
+        bak = os.path.join(tmpdir, name)
+        try:
+            shutil.copy2(path, bak)
+        except OSError:
+            continue
+        snapshot[name] = (bak, path)
+    if not snapshot:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return {}
+    snapshot["__tmpdir__"] = (tmpdir, "")
+    return snapshot
+
+
+def _restore_build_outputs(snapshot):
+    """干跑结束把编译产物还原成本次运行前的那一份（含字节摘要）。"""
+    if not snapshot:
+        return
+    for name, (bak, dest) in list(snapshot.items()):
+        if name == "__tmpdir__":
+            continue
+        try:
+            shutil.copy2(bak, dest)
+        except OSError:
+            pass
+    tmpdir = (snapshot.get("__tmpdir__") or ("",))[0]
+    if tmpdir:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
 
 class PublishLocked(RuntimeError):
     """另一个发布进程正持有发布锁。"""
@@ -942,6 +986,20 @@ def main():
     os.makedirs(rdir, exist_ok=True)
 
     reports = {}
+
+    # 干跑护栏（2026-11-21 事故）：--dry-run 本来只该「看结论」，但 build.py
+    # 属于门禁之一，重跑就会把 PDF 重新编译一遍；XeLaTeX 产物带 CreationDate，
+    # 逐字节摘要必然变化 → 交付后干跑一次就把六份验收记录绑定的
+    # student_pdf_sha256 全部打成失效（本意是体检，结果把证据链弄脏）。
+    # 处理：干跑前把既有编译产物快照到临时目录，干跑结束时原样还原。
+    dry_run_snapshot = None
+    if args.dry_run:
+        dry_run_snapshot = _snapshot_build_outputs(pdir)
+        if dry_run_snapshot:
+            # 无论从哪条分支返回，退出时都还原（门禁可能中途 return 1/2）
+            atexit.register(_restore_build_outputs, dry_run_snapshot)
+            print("[deliver] 干跑护栏：已快照 %d 份编译产物，结束时原样还原"
+                  % (len(dry_run_snapshot) - 1))
 
     # 2. 前置变异步骤（D1）：shuffle(apply) 必须先于受审摘要计算，
     #    否则内容一变全部报告的 input_digest 绑定失配，首次 deliver 必失败。
