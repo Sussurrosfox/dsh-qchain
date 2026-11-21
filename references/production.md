@@ -265,7 +265,35 @@ Phase 0 可选配置（`scripts/gen_config.py` 校验，配置层保留字符串
 
 `scripts/progress.py`（工具 `qchain_progress`）只读盘面证据输出确定性进度：阶段（写作轮/语义审读轮/T4 验收轮）、scope 完成度（total/queued/running/done/reused）、队列深度、运行中数、缓存条目、按证据台账平均耗时与真实并发度估算的预计剩余秒数。可每 1-2 秒轮询，零副作用。
 
-### B12 回归基线
+### B12 跨切片一致性门禁（check_consistency.py，XC）
+
+T4 的五节验收各自只看**本片**，跨切片的矛盾长期无人负责——2026-11-20 交付件因此出现 sec3/sec4 节序号撞成 `IV/IV`（装配后 I→II→III→IV→IV）、正文「§ II」在节号漂移后悬空、同一术语两节各建一张定义卡、页首主标题（课程编号）与首节标题（教材节号）口径对不上，而当时 13 份门禁全绿。
+
+`scripts/check_consistency.py`（T3 门禁 + deliver.py 的 MUST_PASS 清单）只判**机械可核**的四类：
+
+| 码 | 判定 | 级别 |
+| --- | --- | --- |
+| `XC_SECTION_REF` | 跨切片 `§`/`\S` 节号引用必须指向真实存在的节（自指→warning，悬空/非法罗马数字→error）；`\section*{}` 标题里的 `§ 3.1.1` 属教材节号，掩蔽不判 | error |
+| `XC_RELATIVE_REF` | 首切片不得出现「上一节」、末切片不得出现「下一节」 | error |
+| `XC_DUP_TERM` / `XC_DUP_PREREQ` | `definition` / `microknowledge` 标题术语跨切片重复（「本节结论」等通用框标题豁免） | warning |
+| `XC_MAIN_TITLE` | `main_title` / `main_subtitle` / 首节标题三者必须能对上，否则提示补副标题 | warning |
+
+报告里 `evidence.not_covered` **明文声明**不覆盖语义级断言互相矛盾、记号体系冲突、证明策略前后矛盾——这些只能由 `check_semantic` 与真人复核判定，本门禁不担保。路由：`XC_*` 落该片返修（`XC_MAIN_TITLE` 交环境侧改 config.yaml）。
+
+### B13 按切片局部重做通道（rework_section.py）
+
+交付后只改**一节**（真实案例：sec4 节序号 `IV→V` 就一个字符）时，旧流程必须 `retry_gate` 把图从 `T4_DELIVERED` 拨回 `T3_CHECKS_PENDING`，整链五节重跑门禁、T4 重新派发多批验收——单节勘误付整链代价。
+
+`scripts/rework_section.py <self_dir> --section sec4 --reason "..." [--approved-by 真人] [--reopen] [--dry-run]` 把这件事收敛成一次原子动作：
+
+1. 记下该切片改动前后 sha256，校验切片文件存在（不猜同名目录）；
+2. 把**该节已失效**的证据搬进 `.pd/rework/<时间戳>/`（**搬走留档，绝不删除**）：`.pd/semantic/<sec>.json`（含 `<sec>-*.json` 变体）、`.pd/acceptance/<sec>.json`、`.pd/acceptance/<sec>-source-vs-output.md`；
+3. 写台账 `.pd/rework/<时间戳>/index.json`（批准人、理由、搬走的文件与各自 sha256、改动前 stage）；
+4. `--reopen` 时自动登记一次 `retry_gate` 把终态拨回 T3（**必须真人署名**，Agent 不得自我豁免）；重开后流水线只会对缺证据/摘要不符的切片重新审读与验收，其余切片沿用 PASS 记录。
+
+边界：不改正文（谁改内容谁负责）、不跳门禁（重开后仍要过 `check_semantic`/`check_provenance`/T4 验收）、不删证据。
+
+### B14 回归基线
 
 `python -m unittest discover scripts -p "test_*.py"` 全绿（394 tests）。新增测试文件：`test_contracts.py`、`test_source_inventory.py`、`test_mapping_contract.py`、`test_check_fidelity.py`、`test_scope_selection.py`、`test_artifact_cache.py`、`test_gate_runner.py`、`test_worker_registry.py`、`test_semantic_nodes.py`、`test_scope.py`、`test_provenance.py`、`test_progress.py`。
 

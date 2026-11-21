@@ -136,6 +136,17 @@ CODE_ROUTES: Dict[str, Route] = {
     "NUMBERING_MICROKNOWLEDGE_MISSING": Route("numbering_pre", "agent", SECTION),
     "NUMBERING_PROBCHAIN_EMPTY": Route("numbering_chain", "agent", SECTION),
     "NUMBERING_LEGACY_SERIES": Route("numbering_legacy", "agent", SECTION),
+    # --- 跨切片一致性（check_consistency）：矛盾都落在某个 sec*.tex 内 ---
+    # 事故 2026-11-20：五节验收只审本片，sec3/sec4 节序号撞成 IV/IV、正文
+    # 「§ II」在节号漂移后悬空、同一术语两节各建一卡，全部无人负责。
+    # 这几类都是「本片可改」的确定性缺陷 → 派该片返修；定位不到即 HALT。
+    "XC_SECTION_REF": Route("consistency_ref", "agent", SECTION),
+    "XC_RELATIVE_REF": Route("consistency_rel", "agent", SECTION),
+    "XC_DUP_TERM": Route("consistency_term", "agent", SECTION),
+    "XC_DUP_PREREQ": Route("consistency_prereq", "agent", SECTION),
+    # 主标题口径在 config.yaml（不在切片写域内）→ 交环境侧改配置
+    "XC_MAIN_TITLE": Route("consistency_title", "environment", ENV_TARGET),
+    "XC_OTHER": Route("consistency_generic", "agent", SECTION),
     # 兜底码：编号类问题除装配外一律落在 sec*.tex 内（仍需定位成功，否则 HALT）
     "NUMBERING_OTHER": Route("numbering_generic", "agent", SECTION),
     # 装配问题由引擎自己的 t2_assemble_main 产生，作者改不了
@@ -259,6 +270,8 @@ GATE_ERROR_ROUTES: Dict[str, Route] = {
     "check_dialogue": Route("dialogue", "agent", SECTION),
     "compare_versions": Route("compare_leak", "agent", SECTION),
     "build": Route("build_latex", "agent", SECTION),
+    # 跨切片一致性：矛盾都在某一片里可改（主标题口径除外，由 code 覆盖）
+    "check_consistency": Route("consistency", "agent", SECTION),
 }
 
 #: 这些门禁的 warning 在 strict 下才阻断（教学建议 / 限额类）
@@ -286,7 +299,7 @@ MESSAGE_CODE_ROUTES = (
                 re.I), "LATEX_SYNTAX_ERROR"),
     # ---- check_numbering ----
     (re.compile(r"\\fillin.*(选项|参考答案|空项)", re.I), "NUMBERING_FILLIN_OPTIONS"),
-    (re.compile(r"\\\$ 定界符不配对", re.I), "NUMBERING_MATH_DELIM"),
+    (re.compile(r"\$ 定界符不配对", re.I), "NUMBERING_MATH_DELIM"),
     (re.compile(r"\\item 出现在列表环境之外|没有配对的 \\begin|交叉闭合|未闭合"
                 r"|环境内没有任何 \\item", re.I), "NUMBERING_ENV_UNBALANCED"),
     (re.compile(r"恰好含一个 .* 环境", re.I), "NUMBERING_TEACHER_ENV_COUNT"),

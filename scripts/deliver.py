@@ -53,6 +53,10 @@ PRE_CHECKS = [
 ]
 CHECKS = [
     ("check_numbering.py", "check_numbering.json"),
+    # 跨切片一致性（2026-11-20 事故：五节验收各审本片，sec3/sec4 节序号撞成
+    # IV/IV、正文「§ II」悬空、同术语两节各建卡，交付前无人负责）。只判机械
+    # 可核部分，语义矛盾仍归 check_semantic 与真人复核。
+    ("check_consistency.py", "check_consistency.json"),
     # §7 scope_gate：生效配置与 Phase 0 冻结合同零漂移（模式/课时/策略/
     # 范围变更/节数规划），任何未经人工确认的范围变更在此阻断
     ("check_scope.py", "check_scope.json"),
@@ -86,6 +90,7 @@ ALL_CHECK_REPORTS = [e[1] for e in PRE_CHECKS] + [e[1] for e in CHECKS]
 # 结构门禁全绿 ≠ 排版正确（曾出现 PDF 选项整段空白而 17 项门禁全绿），
 # 首页 + 选项页必须真渲染出 PNG 供真人过目（--skip-smoke 显式跳过并留痕）。
 MUST_PASS = ("shuffle_options.json", "check_numbering.json",
+             "check_consistency.json",
              "check_scope.json",
              "check_pedagogy.json", "check_dialogue.json",
              "check_fidelity.json", "check_semantic.json",
@@ -257,9 +262,23 @@ def smoke_gate_status(self_dir, fmt, skip=False):
     ok_png, png_reason, ink_summary = inspect_smoke_pngs(self_dir, man)
     if not ok_png:
         return False, png_reason
-    return True, ("渲染冒烟硬门槛通过（%s，PNG %d 张%s）；截图由机械判据"
+    # WP-11（render_smoke v1.2 起自动生成）：machine-check.json 存在且
+    # overall 非 pass 时把状态拼进通过语（纯提示，不改 ok 布尔）——交付侧
+    # 可见机器证据；真人逐张判定走 human-review.json 双通道，由流水线
+    # t4 人工复核断点把关。
+    mc_note = ""
+    mc = load_json(os.path.join(
+        os.path.dirname(os.path.join(self_dir, SMOKE_MANIFEST_REL)),
+        "machine-check.json"))
+    if mc is not None:
+        mc_status = ((mc.get("overall") or {}).get("status"))
+        if mc_status and mc_status != "pass":
+            mc_note = ("；machine-check overall=%s（确定性像素指标，"
+                       "供真人复核参考）" % mc_status)
+    return True, ("渲染冒烟硬门槛通过（%s，PNG %d 张%s%s）；截图由机械判据"
                   "核验过分辨率与墨迹占比，真人仍建议抽查 .pd/review/smoke/"
-                  % (SMOKE_REPORT_REL.replace(os.sep, "/"), png_count, ink_summary))
+                  % (SMOKE_REPORT_REL.replace(os.sep, "/"), png_count,
+                     ink_summary, mc_note))
 
 
 def inspect_smoke_pngs(self_dir, man):
@@ -473,6 +492,151 @@ def release_paths(pdir):
             os.path.join(pdir, ".release-prev"))
 
 
+#: 发布锁（2026-11-21）：.pd/deliver.lock
+#:
+#: 事故背景：流水线的 t4_promote_and_deliver 节点与手工 `deliver.py` 并发跑时，
+#: 两者共用同一个 .release-staging（prepare_staging 开头就 rmtree 再 makedirs），
+#: 于是互相删对方的半成品 → 两次 exit 2「最终交付门禁未通过」，而真因被吞在
+#: 互删里（日志只剩门禁结论）。现在发布链路持锁独占：撞锁立即失败并指名占用者，
+#: 过期锁（持有进程已死 / 超过 TTL）自动接管。
+PUBLISH_LOCK_NAME = "deliver.lock"
+PUBLISH_LOCK_TTL_SECONDS = 3600
+
+
+class PublishLocked(RuntimeError):
+    """另一个发布进程正持有发布锁。"""
+
+
+def publish_lock_path(pdir):
+    return os.path.join(pdir, ".pd", PUBLISH_LOCK_NAME)
+
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import subprocess
+            out = subprocess.run(
+                ["tasklist", "/FI", "PID eq %d" % pid, "/NH"],
+                capture_output=True, text=True, timeout=15)
+            return str(pid) in (out.stdout or "")
+        except Exception:
+            return True   # 查不到就当活着，宁可不抢锁
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _lock_is_stale(doc):
+    if not doc:
+        return True          # 锁文件损坏 → 视为过期（内容不可信）
+    pid = doc.get("pid")
+    if pid and not _pid_alive(pid):
+        return True
+    try:
+        started = float(doc.get("started_at_epoch") or 0)
+    except (TypeError, ValueError):
+        started = 0
+    if started and (time.time() - started) > PUBLISH_LOCK_TTL_SECONDS:
+        return True
+    return not pid and not started
+
+
+def acquire_publish_lock(pdir, owner="deliver.py"):
+    """抢占发布锁；被活着的进程占用时抛 PublishLocked（指名占用者）。"""
+    path = publish_lock_path(pdir)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    payload = {
+        "schema": "qchain-deliver-lock/1",
+        "pid": os.getpid(),
+        "owner": owner,
+        "host": os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "",
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "started_at_epoch": time.time(),
+        "self_dir": pdir,
+    }
+    for attempt in (1, 2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            doc = _read_lock(path)
+            if _lock_is_stale(doc):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                if attempt == 1:
+                    continue
+            raise PublishLocked(
+                "另一个发布进程正持有发布锁 %s（pid=%s，owner=%s，起始时间 %s）。\n"
+                "并发发布会让两个进程互删 .release-staging，表现为"
+                "「最终交付门禁未通过」而真因不可见。\n"
+                "确认没有其他发布在跑时可删除该锁文件后重试。"
+                % (os.path.relpath(path, pdir).replace(os.sep, "/"),
+                   doc.get("pid"), doc.get("owner"), doc.get("started_at")))
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            return path
+    raise PublishLocked("无法获取发布锁 %s（重试后仍冲突）" % path)
+
+
+def release_publish_lock(path):
+    try:
+        doc = _read_lock(path)
+        if doc.get("pid") in (None, os.getpid()):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _lock_depth():
+    return _PUBLISH_LOCK_STATE.get("depth", 0)
+
+
+#: 发布锁可重入（atomic_release → prepare_staging 会嵌套调用）
+_PUBLISH_LOCK_STATE = {"depth": 0, "path": None}
+
+
+class publish_lock:  # noqa: N801 - 当上下文管理器用，小写更贴近调用点
+    """发布链路独占锁（可重入）。用法：with publish_lock(pdir): ..."""
+
+    def __init__(self, pdir, owner="deliver.py"):
+        self.pdir = pdir
+        self.owner = owner
+        self.path = None
+
+    def __enter__(self):
+        if _PUBLISH_LOCK_STATE["depth"] == 0:
+            self.path = acquire_publish_lock(self.pdir, self.owner)
+            _PUBLISH_LOCK_STATE["path"] = self.path
+        _PUBLISH_LOCK_STATE["depth"] = _PUBLISH_LOCK_STATE["depth"] + 1
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        _PUBLISH_LOCK_STATE["depth"] = max(0, _PUBLISH_LOCK_STATE["depth"] - 1)
+        if _PUBLISH_LOCK_STATE["depth"] == 0 and _PUBLISH_LOCK_STATE["path"]:
+            release_publish_lock(_PUBLISH_LOCK_STATE["path"])
+            _PUBLISH_LOCK_STATE["path"] = None
+        return False
+
+
 def prepare_staging(pdir, manifest, fmt="both", html_smoke=None,
                     html_smoke_mode="strict"):
     """按 fmt 把交付物装配进 .release-staging 并做全部离线验收。
@@ -650,25 +814,26 @@ def atomic_release(pdir, manifest, fmt="both", html_smoke=None,
     捕获 HtmlSmokeBlockedEnv 降级（见 main 的 try/except）。
     """
     rel, staging, backup = release_paths(pdir)
-    try:
-        manifest = prepare_staging(pdir, manifest, fmt=fmt, html_smoke=html_smoke,
-                                  html_smoke_mode=html_smoke_mode)
-    except HtmlSmokeBlockedEnv as exc:
-        # auto 模式：浏览器不可用。重新装一次 staging，把降级记录写进 manifest
-        # 后照常发布——"没法验"如实记录，"验不过"仍然中止。
-        manifest = _degrade_after_blocked_env(pdir, manifest, fmt, exc)
-    if os.path.isdir(rel):
-        if os.path.exists(backup):
-            shutil.rmtree(backup)
-        os.rename(rel, backup)
-    try:
-        os.rename(staging, rel)
-    except Exception:
+    with publish_lock(pdir, "deliver.py:atomic_release"):
+        try:
+            manifest = prepare_staging(pdir, manifest, fmt=fmt, html_smoke=html_smoke,
+                                      html_smoke_mode=html_smoke_mode)
+        except HtmlSmokeBlockedEnv as exc:
+            # auto 模式：浏览器不可用。重新装一次 staging，把降级记录写进 manifest
+            # 后照常发布——"没法验"如实记录，"验不过"仍然中止。
+            manifest = _degrade_after_blocked_env(pdir, manifest, fmt, exc)
+        if os.path.isdir(rel):
+            if os.path.exists(backup):
+                shutil.rmtree(backup)
+            os.rename(rel, backup)
+        try:
+            os.rename(staging, rel)
+        except Exception:
+            if os.path.isdir(backup):
+                os.rename(backup, rel)
+            raise
         if os.path.isdir(backup):
-            os.rename(backup, rel)
-        raise
-    if os.path.isdir(backup):
-        shutil.rmtree(backup)
+            shutil.rmtree(backup)
     return rel
 
 
@@ -1082,8 +1247,9 @@ def main():
         if fmt in ("html", "both") and not skip_html_smoke:
             _rel, _staging, _backup = release_paths(pdir)
             try:
-                prepare_staging(pdir, manifest, fmt=fmt, html_smoke=None,
-                               html_smoke_mode=args.html_smoke_mode)
+                with publish_lock(pdir, "deliver.py:dry-run"):
+                    prepare_staging(pdir, manifest, fmt=fmt, html_smoke=None,
+                                   html_smoke_mode=args.html_smoke_mode)
             except HtmlSmokeBlockedEnv as e:
                 if args.html_smoke_mode != "auto":
                     print("[deliver] 发布中止（HTML 离线包浏览器验收未通过）: %s" % e)
@@ -1115,6 +1281,9 @@ def main():
         rel = atomic_release(pdir, manifest, fmt=fmt,
                              html_smoke=(False if skip_html_smoke else None),
                              html_smoke_mode=args.html_smoke_mode)
+    except PublishLocked as e:
+        print("[deliver] 发布中止（并发发布争用）: %s" % e)
+        return 2
     except HtmlSmokeError as e:
         print("[deliver] 发布中止（HTML 离线包浏览器验收未通过）: %s" % e)
         print("  提示: %s" % HTML_SMOKE_SKIP_HINT)

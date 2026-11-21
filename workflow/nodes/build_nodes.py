@@ -418,6 +418,15 @@ def node_t3_checks(state: ShrinkCoursewareState) -> Dict[str, Any]:
             "report_rel_path": ".pd/reports/check_numbering.json",
         },
         {
+            # 跨切片一致性（2026-11-20 事故：五节验收只审本片，sec3/sec4 节序号
+            # 撞成 IV/IV、正文「§ II」悬空、同术语两节各建卡，全部无门禁负责）。
+            # 只判机械可核的部分；语义矛盾由 check_semantic 与真人复核负责。
+            "gate_name": "check_consistency",
+            "script_name": "check_consistency.py",
+            "args": [self_dir],
+            "report_rel_path": ".pd/reports/check_consistency.json",
+        },
+        {
             "gate_name": "check_dialogue",
             "script_name": "check_dialogue.py",
             "args": [self_dir],
@@ -492,6 +501,7 @@ def node_t3_checks(state: ShrinkCoursewareState) -> Dict[str, Any]:
     gate_patch = {
         "pedagogy_gate": reports["check_pedagogy"],
         "check_numbering_gate": reports["check_numbering"],
+        "consistency_gate": reports["check_consistency"],
         "dialogue_gate": reports["check_dialogue"],
         "scope_gate": reports["check_scope"],
         "fidelity_gate": reports["check_fidelity"],
@@ -522,7 +532,17 @@ def node_t3_checks(state: ShrinkCoursewareState) -> Dict[str, Any]:
             f"编号结构检查未通过: {num_report['status']}",
             _extract_target_sec(num_report))
 
-    # 3. Dialogue gate (课堂对话层结构与防泄露硬门禁)
+    # 3. 跨切片一致性门禁（节序号引用/相对指代/重复术语/主标题口径）
+    xc_report = reports["check_consistency"]
+    history.append(f"T3: check_consistency 状态: {xc_report['status']} (退出 {xc_report['exit_code']})")
+
+    if not xc_report["passed"]:
+        return _routed_failure(
+            gate_patch, history, "check_consistency", "跨切片一致性门禁", xc_report,
+            f"跨切片一致性检查未通过: {xc_report['status']}",
+            _extract_target_sec(xc_report))
+
+    # 4. Dialogue gate (课堂对话层结构与防泄露硬门禁)
     dia_report = reports["check_dialogue"]
     history.append(f"T3: check_dialogue 状态: {dia_report['status']} (退出 {dia_report['exit_code']})")
 
@@ -808,20 +828,24 @@ def _run_render_gate(self_dir: str, fmt: str, run_id: Optional[str] = None
 
 _RE_SEC_MSG_TOKEN = re.compile(
     r'(?<![0-9A-Za-z_])sec[0-9A-Za-z_-]*[0-9A-Za-z](?![0-9A-Za-z_-])')
-_SEC_NAME_HEAD = re.compile(r'^(sec[0-9A-Za-z]+)')
+_SEC_NAME_HEAD = re.compile(r'^(sec[0-9A-Za-z_]+)')
 
 
 def _sec_tokens_in_message(msg: str) -> List[str]:
     r"""从一条 issue 消息按出现顺序提取节名候选（去重）。
 
-    覆盖 "卡片 sec6-07"、"qid=sec6-q1"、"sec6.tex" 等形态：候选 token
-    允许携带卡片号/题号/文件名后缀，统一截回节名本身（sec6-07 → sec6）。
-    集合名词（sec*.tex）与模板名（sec_template）不产生候选。
+    覆盖 "卡片 sec6-07"、"qid=sec6-q1"、"sec6.tex"、"sec_3.tex" 等
+    形态：候选 token 允许携带卡片号/题号/文件名后缀，统一截回节名
+    本身（sec6-07 → sec6；下划线节名 sec_3 不被截断）。集合名词
+    （sec*.tex）不产生候选；模板名 sec_template 永远不是修复目标
+    （不在 tex2cards.sec_inputs 清单内），显式跳过。
     """
     out: List[str] = []
     for m in _RE_SEC_MSG_TOKEN.finditer(msg):
         head = _SEC_NAME_HEAD.match(m.group(0))
-        if head and head.group(1) not in out:
+        if not head or head.group(1) == "sec_template":
+            continue
+        if head.group(1) not in out:
             out.append(head.group(1))
     return out
 

@@ -194,6 +194,8 @@ def seed_reports(d, compare_status="pass"):
                for n in ("student", "teacher")}
     tools = {"shuffle_options.json": ("shuffle_options.py", "1.0"),
              "check_numbering.json": ("check_numbering.py", "2.2"),
+             # B12 跨切片一致性门禁（XC）：合成工程节序号连续、无跨片引用
+             "check_consistency.json": ("check_consistency.py", "1.0"),
              "check_pedagogy.json": ("check_pedagogy.py", "1.1"),
              "check_dialogue.json": ("check_dialogue.py", "1.3"),
               # F3 来源忠实性门禁：合成工程自带契约链（见 make_project），
