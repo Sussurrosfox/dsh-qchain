@@ -37,6 +37,18 @@ SOURCE_MAP_STATUSES = ("PRESERVED", "EXPLAINED", "BRIDGED",
 SOURCE_MAP_ACTIONS = ("PRESERVE", "EXPLAIN", "BRIDGE", "EXTEND")
 _RE_SOURCE_MAP_ROW = re.compile(
     r"^\s*(SRC-\d+)\s*->\s*(\S+)\s*->\s*(\w+)\s*->\s*(\w+)\s*->\s*(.+?)\s*$")
+# 映射行候选：检测宽松、解析严格。判定映射行必须看「这一行是不是以来源
+# 编号起头的映射行」——只看行内有没有箭头，会把提示词自带的写法说明
+# （「行格式：source_id -> output_scope -> action -> status -> reason」）当成
+# 映射行而报格式错（生产实证：1.4.1 首轮 F2 假阳性，replan 空耗至 HALT）。
+# 但反过来也不能只看「行首正好是 SRC-」：子 Agent 常见的装饰写法（`**SRC-009**`、
+# `（1）SRC-008`、`src-001`、`SRC_007`）也是**本该报格式错**的坏行，若被
+# 跳过就成了静默放过（坏 action/坏 status 不校验、来源单元悄悄脱离映射）。
+# 故：先剥装饰（BOM/缩进/列表符/引用符/编号/强调符）与大小写归一，再判
+# 「SRC 编号 + 行内箭头」；真正的行格式仍由 _RE_SOURCE_MAP_ROW 严格解析。
+_RE_SOURCE_MAP_DECOR = re.compile(
+    r"^(?:[\ufeff\s]|[-*+>]|\(?\d+[.)]|（\d+）|[*_]{1,2})+")
+_RE_SOURCE_MAP_CANDIDATE = re.compile(r"^SRC[-_ ]?\d+.*->", re.IGNORECASE)
 
 
 def _execution_policy(self_dir: str) -> Dict[str, Any]:
@@ -132,13 +144,15 @@ def _validate_source_map(self_dir: str, path: Optional[str] = None) -> List[str]
         return ["%s 缺失（F2 映射契约要求逐行来源映射）" % label]
     errors: List[str] = []
     rows = 0
-    with open(path, "r", encoding="utf-8") as f:
+    # utf-8-sig：子 Agent 可能写出带 BOM 的文件，BOM 会让首行候选门失配。
+    with open(path, "r", encoding="utf-8-sig") as f:
         for lineno, line in enumerate(f, 1):
             stripped = line.strip()
             if not stripped or stripped.startswith(("#", "<!--", "|")):
                 continue
-            if "->" not in stripped:
-                continue  # 说明性文字行
+            if not _RE_SOURCE_MAP_CANDIDATE.match(
+                    _RE_SOURCE_MAP_DECOR.sub("", stripped)):
+                continue  # 说明性文字行（不以来源编号起头，或无箭头分隔）
             rows += 1
             m = _RE_SOURCE_MAP_ROW.match(stripped)
             if not m:
@@ -157,7 +171,10 @@ def _validate_source_map(self_dir: str, path: Optional[str] = None) -> List[str]
                               % (label, lineno, status,
                                  "/".join(SOURCE_MAP_STATUSES)))
     if rows == 0:
-        errors.append("%s 没有任何 SRC-xxx 映射行（F2 契约）" % label)
+        errors.append(
+            "%s 没有任何 SRC-xxx 映射行（F2 契约）：每行须以 SRC-编号 起头、"
+            "用 ASCII 箭头 -> 分隔 scope/action/status/reason；写成 markdown "
+            "表格或纯列表项都不算映射行" % label)
     return errors
 
 

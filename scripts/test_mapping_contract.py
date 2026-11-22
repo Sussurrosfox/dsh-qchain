@@ -136,6 +136,95 @@ class T02SourceMapValidation(unittest.TestCase):
         self.assertTrue(any("没有任何 SRC-xxx 映射行" in e for e in errors))
 
 
+class T02bSourceMapFalsePositive(unittest.TestCase):
+    """F2 假阳性回归（生产实证：1.4.1 首轮 replan 空耗至 HALT）。
+
+    旧判定用「行内含 ASCII 箭头」当映射行，于是提示词自带的写法说明行
+    （「行格式：`source_id -> output_scope -> action -> status -> reason`」）
+    被当成坏行；错误必须来自「行首 SRC-xxx 却不符合行格式」，而不是来自
+    任何含箭头的行。反向也不能只看行首：以 SRC- 开头的叙述句没有箭头，
+    不该判成坏行。
+    """
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="qct_map4_")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.self_dir = os.path.join(self.d, "self")
+        os.makedirs(self.self_dir)
+
+    def _write_map(self, text):
+        with open(os.path.join(self.self_dir, "source-map.md"), "w",
+                  encoding="utf-8") as f:
+            f.write(text)
+
+    def test_t12_hint_line_with_arrows_is_not_a_row(self):
+        self._write_map(
+            "# 来源映射\n\n"
+            "- 行格式：`source_id -> output_scope -> action -> status -> reason`\n"
+            "- action -> status 的合法取值见下，禁止自造。\n\n"
+            "SRC-001 -> sec1 -> PRESERVE -> PRESERVED -> 导言区由装配层承接\n"
+            "SRC-002 -> sec1 -> EXPLAIN -> EXPLAINED -> 定义改写为学案叙述\n")
+        self.assertEqual(mn._validate_source_map(self.self_dir), [])
+
+    def test_t13_prose_line_starting_with_src_id_ignored(self):
+        self._write_map(
+            "# 来源映射\n\n"
+            "SRC-001..SRC-002 映射如下，逐单元登记。\n"
+            "SRC-002 的 reason 见上一行说明。\n\n"
+            "SRC-001 -> sec1 -> PRESERVE -> PRESERVED -> 导言区\n"
+            "SRC-002 -> sec1 -> EXPLAIN -> EXPLAINED -> 定义改写\n")
+        self.assertEqual(mn._validate_source_map(self.self_dir), [])
+
+    def test_t14_malformed_row_still_detected(self):
+        self._write_map(
+            "# 来源映射\n\n"
+            "SRC-001 -> sec1 -> PRESERVE -> PRESERVED -> 正常行\n"
+            "SRC-002 -> sec1 缺箭头分隔\n"
+            "1. SRC-003 -> sec2 有序列表里的坏行\n")
+        errors = mn._validate_source_map(self.self_dir)
+        self.assertEqual(
+            len([e for e in errors if "映射行格式" in e]), 2,
+            "行首 SRC- 但格式不合契约的两行仍须报错：%s" % errors)
+
+    def test_t15_bom_first_row_still_validated(self):
+        good = "SRC-002 -> sec1 -> PRESERVE -> PRESERVED -> 正常行\n"
+        # 精确模拟「文件带 BOM」：首字节即 U+FEFF（用 utf-8 写，让 \ufeff 成为
+        # 唯一 BOM，而不是 utf-8-sig 再额外补一个）。
+        with open(os.path.join(self.self_dir, "source-map.md"), "w",
+                  encoding="utf-8") as f:
+            f.write("\ufeffSRC-001 -> sec1 -> BAD -> EXPLAINED -> 坏 action\n"
+                    + good)
+        errors = mn._validate_source_map(self.self_dir)
+        self.assertTrue(any("action=BAD" in e for e in errors),
+                        "带 BOM 的首行也必须被校验：%s" % errors)
+
+    def test_t16_near_miss_prefixes_still_reported(self):
+        self._write_map(
+            "# 来源映射\n\n"
+            "SRC-001 -> sec1 -> PRESERVE -> PRESERVED -> 正常行\n"
+            "src-002 -> sec1 -> PRESERVE -> PRESERVED -> 小写来源编号\n"
+            "SRC_003 -> sec1 -> PRESERVE -> PRESERVED -> 下划线编号\n"
+            "**SRC-004** -> sec1 -> PRESERVE -> PRESERVED -> 加粗编号\n"
+            "（1）SRC-005 -> sec1 -> PRESERVE -> PRESERVED -> 全角编号\n"
+            "> SRC-006 -> sec1 -> PRESERVE -> PRESERVED -> 引用符行\n")
+        errors = mn._validate_source_map(self.self_dir)
+        self.assertEqual(
+            len([e for e in errors if "映射行格式" in e]), 5,
+            "装饰写法是坏行，不能被静默跳过：%s" % errors)
+
+    def test_t17_doc_lines_of_every_flavor_never_flagged(self):
+        self._write_map(
+            "# 来源映射\n\n"
+            "- 行格式：`source_id -> output_scope -> action -> status -> reason`\n"
+            "* action -> status 取值见词表，禁止自造。\n"
+            "1. 先说结论：SRC-001..SRC-003 全部 PRESERVED，不跨节搬移。\n"
+            "SRC-001..SRC-003 共 3 个单元，映射如下。\n\n"
+            "SRC-001 -> sec1 -> PRESERVE -> PRESERVED -> 导言区\n"
+            "SRC-002 -> sec1 -> PRESERVE -> PRESERVED -> 标题页\n"
+            "SRC-003 -> sec1 -> EXPLAIN -> EXPLAINED -> 定义改写\n")
+        self.assertEqual(mn._validate_source_map(self.self_dir), [])
+
+
 class T03RequestNode(unittest.TestCase):
 
     def setUp(self):

@@ -440,14 +440,21 @@ function escapeRe(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-export function selectMapRows(text, keys, { limit = DEFAULTS.maxMapChars, label = 'map' } = {}) {
+export function selectMapRows(text, keys, { limit = DEFAULTS.maxMapChars, label = 'map',
+  alwaysFilter = false } = {}) {
   const full = String(text || '');
   const lines = full.split(/\r?\n/);
-  if (full.length <= limit) {
+  // alwaysFilter：即使全文未超 limit 也按 scope 过滤。放宽字符上限时（例如分层
+  // 档回退到 maxMapChars）必须带上它——否则「全文 ≤ 上限」会直接整表返回，
+  // 把别的节的治理行（"不得先行写入"）泄漏进本批写作者的提示词。
+  if (!alwaysFilter && full.length <= limit) {
     return { text: full, filtered: false, omitted_lines: 0, total_lines: lines.length };
   }
   const ks = (keys || []).map(String).filter(Boolean);
   if (ks.length === 0) {
+    if (full.length <= limit) {
+      return { text: full, filtered: false, omitted_lines: 0, total_lines: lines.length };
+    }
     throw new DispatchPromptError('MAP_TOO_LARGE',
       `${label} 共 ${full.length} 字符超过上限 ${limit}，且没有可用于过滤的 scope`, { label, chars: full.length, limit });
   }
@@ -655,9 +662,36 @@ export function buildDispatchPrompt(request, envIn) {
     ]) {
       const t = readIfFile(fs, path.join(selfDir, file));
       if (!t) continue;
-      const sel = selectMapRows(t, mapKeys, { limit: mapCharLimit, label: file });
+      let sel;
+      let mapBudget = mapCharLimit === maxMapChars ? 'maxMapChars' : 'layered';
+      try {
+        sel = selectMapRows(t, mapKeys, { limit: mapCharLimit, label: file });
+      } catch (err) {
+        // PROMPT-MAP-02（2026-11-22 生产实证）：分层档 12000 字符上限对
+        // 「多切片合批」的写作者过紧——sec1+sec2 合批时 coverage-map.md 按
+        // scope 过滤后仍有 12564 字符（22 单元逐行都带治理理由），T2 直接
+        // MAP_TOO_LARGE 起不来单，而流水线没有拆分请求的原语。故仅在「已按
+        // scope 过滤仍超分层上限」时退到 maxMapChars（40000）硬顶重试，且
+        // **仍按 scope 过滤**（alwaysFilter：放宽的是字符上限，不是越界约束）。
+        // 无 scope 可过滤、或本批本来就用硬顶（mapCharLimit === maxMapChars：
+        // non-layered 档与 planning 角色）时仍按原错误抛出（不静默放宽，也不
+        // 做「同参数再过滤一遍」的空转）。
+        if (!(err && err.code === 'MAP_TOO_LARGE') || !mapKeys.length
+            || mapCharLimit >= maxMapChars) throw err;
+        sel = selectMapRows(t, mapKeys, { limit: maxMapChars, label: file, alwaysFilter: true });
+        mapBudget = 'layered-fallback-maxMapChars';
+        // 放宽是「降级」而非正常路径：留一条可核验的痕迹（只写元数据，
+        // 写失败不影响出单）。
+        appendDebugRecord(selfDir, {
+          event: 'map_budget_fallback', dispatch_id: request.dispatch_id || '',
+          file, full_chars: t.length, chars: sel.text.length,
+          limit: maxMapChars, layered_limit: mapCharLimit,
+          omitted_lines: sel.omitted_lines,
+        }, envIn);
+      }
       mapMeta[file] = { chars: sel.text.length, full_chars: t.length,
-                        filtered: sel.filtered, omitted_lines: sel.omitted_lines };
+                        filtered: sel.filtered, omitted_lines: sel.omitted_lines,
+                        budget: mapBudget };
       const why = sel.omitted_lines
         ? `已按本批 scope 过滤，其余 ${sel.omitted_lines} 行未内嵌`
         : (sel.text.length < t.length ? '已截断' : '');

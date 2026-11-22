@@ -312,6 +312,121 @@ test('PROMPT-03 作者映射表：旧版 slice(0,3000) 会丢的尾行现在出�
   } finally { rmrf(root); }
 });
 
+// ---------------------------------------------------------------- PROMPT-03c 分层上限回退
+test('PROMPT-03c 多切片合批：分层 12K 上限过滤后仍超 → 退到 40K 硬顶，不丢单', () => {
+  // 生产实证（1.4.1 run）：sec1+sec2 合批写作者的 coverage-map.md 按 scope
+  // 过滤后仍 12564 字符（22 单元每行都带治理理由）→ MAP_TOO_LARGE，T2 起不来
+  // 单，而流水线没有拆分请求的原语。故分层档仅此情形退到 maxMapChars。
+  const { root, selfDir } = mkProject('map-fallback');
+  try {
+    const head = '# coverage-map.md\n\n## 逐单元覆盖与题链规划\n\n';
+    const row = (i) => `| SRC-${String(i).padStart(3, '0')} | sec1 | PRESERVE | 治理理由第 ${i} 条：该单元须在 sec1 内原样保留，不得先行写入，也不得跨节搬移 |`;
+    const rows = Array.from({ length: 160 }, (_, i) => row(i)).join('\n');
+    const map = `${head}${rows}\n`;
+    assert.ok(map.length > 12000 && map.length < 40000, `夹具长度 ${map.length} 应落在 12K~40K`);
+    w(path.join(selfDir, 'coverage-map.md'), map);
+    w(path.join(root, 'src.tex'), 'SRC-BODY\n');
+    const base = {
+      dispatch_id: 'dp', stage: 'T2_WRITE_BATCH', role: 'batch author', prompt_file: 'subagent_prompt.md',
+      artifacts: ['sec1.tex', 'sec2.tex'], artifact_scopes: { 'sec1.tex': 'sec1', 'sec2.tex': 'sec2' },
+      instruction: 'x', scope: 'sec1', scopes: ['sec1', 'sec2'],
+      context: { input_path: path.join(root, 'src.tex'), section_id: 'sec1' },
+    };
+    const out = RT.buildDispatchPrompt(base, { selfDir, engineRoot: ROOT });
+    const m = out.meta.maps['coverage-map.md'];
+    assert.equal(m.budget, 'layered-fallback-maxMapChars', '记录已回退到硬顶');
+    assert.ok(m.chars > 12000 && m.chars <= 40000, `内嵌 ${m.chars} 字符合法`);
+    assert.ok(out.prompt.includes('治理理由第 159 条'), '尾行治理理由仍在（未截断）');
+
+    // 反向 1：连 40K 硬顶都装不下 → 仍明确报错（不放宽到底）
+    const huge = `${head}${Array.from({ length: 900 }, (_, i) => row(i)).join('\n')}\n`;
+    w(path.join(selfDir, 'coverage-map.md'), huge);
+    assert.throws(() => RT.buildDispatchPrompt(base, { selfDir, engineRoot: ROOT }),
+      (e) => e.code === 'MAP_TOO_LARGE', '超硬顶仍报错');
+
+    // 反向 2：非分层档（prompt_profile=full）本来就用硬顶，不做「同参数再过滤一遍」空转
+    w(path.join(selfDir, 'coverage-map.md'), map);
+    const nonLayered = RT.buildDispatchPrompt({ ...base, prompt_profile: 'full' }, { selfDir, engineRoot: ROOT });
+    assert.equal(nonLayered.meta.maps['coverage-map.md'].budget, 'maxMapChars');
+  } finally { rmrf(root); }
+});
+
+test('PROMPT-03d 回退放宽字符上限时仍按 scope 过滤，别节治理行不进提示词', () => {
+  // 审计发现：回退若只是把 limit 抬到 40000，selectMapRows 的「全文 ≤ 上限
+  // 直接整表返回」分支就会生效 → filtered=false，sec3 的「不得先行写入」等
+  // 治理行泄漏给 sec1+sec2 的写作者，反越界前提被击穿。故回退必须 alwaysFilter。
+  const { root, selfDir } = mkProject('map-fallback-filter');
+  try {
+    const head = '# coverage-map.md\n\n## 逐单元覆盖与题链规划\n\n';
+    const sec1Rows = Array.from({ length: 140 }, (_, i) =>
+      `| SRC-${String(i).padStart(3, '0')} | sec1,sec2 | PRESERVE | MARK-SEC1-${i} 治理理由：该单元须在本批内原样保留，不得跨节搬移，也不得先行写入后续单元的断言 |`).join('\n');
+    const sec3Rows = Array.from({ length: 100 }, (_, i) =>
+      `| SRC-9${String(i).padStart(2, '0')} | sec3 | PRESERVE | MARK-SEC3-${i} 治理理由：本单元属于后续批次，不得先行写入 |`).join('\n');
+    const map = `${head}${sec1Rows}\n${sec3Rows}\n`;
+    assert.ok(map.length > 12000 && map.length < 40000, `夹具长度 ${map.length}`);
+    w(path.join(selfDir, 'coverage-map.md'), map);
+    w(path.join(root, 'src.tex'), 'SRC-BODY\n');
+    const { prompt, meta } = RT.buildDispatchPrompt({
+      dispatch_id: 'dp3d', stage: 'T2_WRITE_BATCH', role: 'batch author', prompt_file: 'subagent_prompt.md',
+      artifacts: ['sec1.tex', 'sec2.tex'], artifact_scopes: { 'sec1.tex': 'sec1', 'sec2.tex': 'sec2' },
+      instruction: 'x', scope: 'sec1', scopes: ['sec1', 'sec2'],
+      context: { input_path: path.join(root, 'src.tex'), section_id: 'sec1' },
+    }, { selfDir, engineRoot: ROOT });
+    const m = meta.maps['coverage-map.md'];
+    assert.equal(m.budget, 'layered-fallback-maxMapChars');
+    assert.equal(m.filtered, true, '回退后仍须过滤（否则整表泄漏）');
+    assert.ok(m.omitted_lines >= 100, `剔除了 ${m.omitted_lines} 行别节记录`);
+    assert.ok(prompt.includes('MARK-SEC1-0'), '本节治理行在');
+    assert.ok(!prompt.includes('MARK-SEC3-0'), '别节治理行不得进入提示词');
+    assert.match(prompt, /此处省略 \d+ 行不相关记录/);
+
+    // 降级要留痕：self/.pd/debug_subagent.log 有一条 map_budget_fallback
+    const dbg = fs.readFileSync(path.join(selfDir, '.pd', 'debug_subagent.log'), 'utf8');
+    assert.ok(dbg.includes('map_budget_fallback'), '降级痕迹落盘');
+    assert.ok(dbg.includes('coverage-map.md'));
+  } finally { rmrf(root); }
+});
+
+test('PROMPT-03e budget 记实际生效上限：planning 用硬顶不记 layered', () => {
+  const { root, selfDir } = mkProject('map-budget-label');
+  try {
+    const rows = Array.from({ length: 300 }, (_, i) =>
+      `| SRC-${String(i).padStart(3, '0')} | sec${(i % 4) + 1} | PRESERVE | 规划理由第 ${i} 条，用于把表撑到分层上限以上 |`).join('\n');
+    const map = `# coverage-map.md\n\n## 覆盖\n\n${rows}\n`;
+    assert.ok(map.length > 12000 && map.length < 40000, `夹具长度 ${map.length}`);
+    w(path.join(selfDir, 'coverage-map.md'), map);
+    w(path.join(root, 'src.tex'), 'SRC-BODY\n');
+    const { meta } = RT.buildDispatchPrompt({
+      dispatch_id: 'dp3e', stage: 'T1_DEPENDENCY', role: '依赖拓扑规划', prompt_file: 'research_prompt.md',
+      artifacts: ['dependency-map.md'], instruction: 'x',
+      context: { input_path: path.join(root, 'src.tex') },
+    }, { selfDir, engineRoot: ROOT });
+    assert.equal(meta.maps['coverage-map.md'].budget, 'maxMapChars', 'planning 免分层上限，不该记 layered');
+  } finally { rmrf(root); }
+});
+
+test('PROMPT-03f 回退到硬顶仍装不下 → MAP_TOO_LARGE 带可定位 detail', () => {
+  const { root, selfDir } = mkProject('map-fallback-overflow');
+  try {
+    const rows = Array.from({ length: 700 }, (_, i) =>
+      `| SRC-${String(i).padStart(3, '0')} | sec1,sec2 | PRESERVE | 治理理由第 ${i} 条：本单元须在本批内原样保留，不得跨节搬移，也不得先行写入 |`).join('\n');
+    w(path.join(selfDir, 'coverage-map.md'), `# coverage-map.md\n\n${rows}\n`);
+    w(path.join(root, 'src.tex'), 'SRC-BODY\n');
+    assert.throws(() => RT.buildDispatchPrompt({
+      dispatch_id: 'dp3f', stage: 'T2_WRITE_BATCH', role: 'batch author', prompt_file: 'subagent_prompt.md',
+      artifacts: ['sec1.tex', 'sec2.tex'], artifact_scopes: { 'sec1.tex': 'sec1', 'sec2.tex': 'sec2' },
+      instruction: 'x', scope: 'sec1', scopes: ['sec1', 'sec2'],
+      context: { input_path: path.join(root, 'src.tex'), section_id: 'sec1' },
+    }, { selfDir, engineRoot: ROOT }), (e) => {
+      assert.equal(e.code, 'MAP_TOO_LARGE');
+      assert.equal(e.detail.limit, 40000);
+      assert.equal(e.detail.label, 'coverage-map.md');
+      assert.match(e.message, /按 scope 过滤后仍有/);
+      return true;
+    });
+  } finally { rmrf(root); }
+});
+
 // ---------------------------------------------------------------- PROMPT-04 批次产物
 test('PROMPT-04 两节批次：任务书与输出协议列出两个产物；越界路径与 scope 不一致被拒绝', () => {
   const { selfDir } = mkProject('batch');
