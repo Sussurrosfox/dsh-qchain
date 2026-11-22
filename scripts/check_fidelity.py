@@ -49,8 +49,14 @@ if hasattr(sys.stderr, "reconfigure"):
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+PLUGIN_ROOT = os.path.abspath(os.path.join(HERE, ".."))
+if PLUGIN_ROOT not in sys.path:
+    sys.path.insert(0, PLUGIN_ROOT)
 
 import evidence  # noqa: E402（scripts/ 已在 sys.path）
+# F2 结构校验 / 快速通道与本门禁共用同一份映射行解析真源：三处各写一套
+# 必然口径分叉（说明行过得了 F2 却被 F3 判坏；装饰写法两边同时静默放过）。
+from workflow import source_map  # noqa: E402
 
 TOOL_NAME = "check_fidelity.py"
 TOOL_VERSION = "1.2"
@@ -63,8 +69,9 @@ SOURCE_MAP_REL = "source-map.md"
 COVERAGE_MAP_REL = "coverage-map.md"
 
 #: F2 映射行：source_id -> output_scope -> action -> status -> reason
-RE_SOURCE_MAP_ROW = re.compile(
-    r"^\s*(SRC-\d+)\s*->\s*(\S+)\s*->\s*([A-Z_]+)\s*->\s*([A-Z_]+)\s*->\s*(.+?)\s*$")
+#: 正则已收敛到 workflow/source_map.py（与 F2 结构校验、快速通道同一真源），
+#: 这里只留别名，防止外部脚本/测试引用旧名时炸。
+RE_SOURCE_MAP_ROW = source_map.ROW_RE
 RE_SOURCE_ANCHOR = re.compile(r"%\s*source:\s*(SRC-\d+)", re.IGNORECASE)
 RE_BRIDGE_ANCHOR = re.compile(r"%\s*bridge:\s*(BR-[\w-]+)", re.IGNORECASE)
 RE_QID_LINE = re.compile(r"^\s*%\s*qid:\s*([^\s%|]+)", re.MULTILINE)
@@ -115,9 +122,9 @@ _EMPTY_TOKENS_SORTED = tuple(sorted(set(_EMPTY_TOKENS), key=len, reverse=True))
 
 ASSET_KIND_LABEL = {"figure": "图形", "table": "表格"}
 
-ACTIONS = ("PRESERVE", "EXPLAIN", "BRIDGE", "EXTEND")
-STATUSES = ("PRESERVED", "EXPLAINED", "BRIDGED",
-            "EXCLUDED_BY_USER", "PENDING_APPROVAL")
+#: action/status 词表：与 F2 结构校验同一真源（workflow/source_map.py）。
+ACTIONS = source_map.ACTIONS
+STATUSES = source_map.STATUSES
 #: 需要批准台账支撑的动作
 APPROVAL_KINDS = {"BRIDGE": "bridge", "EXTEND": "extension"}
 
@@ -178,43 +185,43 @@ def parse_source_map(self_dir):
     """解析 source-map.md，返回 (rows, parse_errors)。
 
     rows: [{source_id, scope, action, status, reason, line}]
+
+    行判定与字段切分统一走 workflow/source_map.py（与 F2 结构校验、快速通道
+    同一真源）：此前本门禁另用「行内含 SRC- 与 ->」+ 全大写字段的私有正则，
+    与 F2 口径分叉——说明行、装饰写法、BOM、小写字段两处结论不一致。
     """
     path = os.path.join(self_dir, SOURCE_MAP_REL)
     if not os.path.isfile(path):
         return None, [{"code": "FIDELITY_MAP_MISSING",
                        "detail": "缺少 source-map.md（%s）" % SOURCE_MAP_REL}]
+    scanned, issues = source_map.scan_source_map(path)
     rows, errors = [], []
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for lineno, line in enumerate(f, 1):
-            if "SRC-" not in line or "->" not in line:
-                continue
-            m = RE_SOURCE_MAP_ROW.match(line)
-            if not m:
-                if re.match(r"^\s*(SRC-\d+)\s*->", line):
-                    errors.append({"code": "FIDELITY_MAP_ROW_FORMAT",
-                                   "detail": "source-map.md:%d 映射行格式不合法"
-                                             % lineno})
-                continue
-            rows.append({
-                "source_id": m.group(1),
-                "scope": m.group(2),
-                "action": m.group(3).upper(),
-                "status": m.group(4).upper(),
-                "reason": m.group(5),
-                "line": lineno,
-            })
-    if not rows and not errors:
-        errors.append({"code": "FIDELITY_MAP_NO_ROWS",
-                       "detail": "source-map.md 没有任何 SRC-xxx 映射行"})
-    for row in rows:
-        if row["action"] not in ACTIONS:
+    for issue in issues:
+        code = issue.get("code")
+        if code == source_map.ISSUE_ROW_FORMAT:
+            errors.append({"code": "FIDELITY_MAP_ROW_FORMAT",
+                           "detail": "source-map.md:%d 映射行格式不合法"
+                                     % issue["line"]})
+        elif code == source_map.ISSUE_NO_ROWS:
+            errors.append({"code": "FIDELITY_MAP_NO_ROWS",
+                           "detail": "source-map.md 没有任何 SRC-xxx 映射行"})
+        elif code == source_map.ISSUE_BAD_ACTION:
             errors.append({"code": "FIDELITY_MAP_BAD_ACTION",
                            "detail": "source-map.md:%d action=%s 非法"
-                                     % (row["line"], row["action"])})
-        if row["status"] not in STATUSES:
+                                     % (issue["line"], issue["action"])})
+        elif code == source_map.ISSUE_BAD_STATUS:
             errors.append({"code": "FIDELITY_MAP_BAD_STATUS",
                            "detail": "source-map.md:%d status=%s 非法"
-                                     % (row["line"], row["status"])})
+                                     % (issue["line"], issue["status"])})
+    for row in scanned:
+        rows.append({
+            "source_id": row["source_id"],
+            "scope": row["scope"],
+            "action": row["action"].upper(),
+            "status": row["status"].upper(),
+            "reason": row["reason"],
+            "line": row["lineno"],
+        })
     return rows, errors
 
 

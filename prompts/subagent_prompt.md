@@ -208,6 +208,31 @@ REQUIRED_OUTPUTS: dialogue-brief, dialogue-script, TeX diff（候选切片）, d
 6. unprompted 题前不得配置 exampledialogue；对白若提供实质步骤，题目必须标 guided 并更新台账。
 7. 对话块不得改变 probchain 计数与 qid；不得把教师版答案写进学生可见对白。
 
+**【对话层硬规则（逐字对照 scripts/check_dialogue.py 门禁常量；与上面规则 3/5 或反剧透红线任何列表出入，以本框为准）】**
+
+T2 语义审读收尾时主控会对每节跑作用域对话预检（`python scripts/check_dialogue.py <self 目录> --sections <SECTION_ID>`，确定性秒级，规则与 t3 全量对话门禁同一口径）；对话违规会连同语义问题并入**同一张返修单**。写对话层前先按本框自检，别把返修轮烧在一页纸规则上：
+
+```text
+末句悬置词表（对话块末句必须至少含其一，且以 ？/?/！/! 结尾）：
+  验算、计算、证明、检验、究竟、能否、谁对、动笔、算一算、写出、代入、核验、检查、验证
+  （写不出悬置感时优先套用模板句式："…究竟谁对？代入定义验算便知！"）
+过早收束黑名单（末句出现任一即判 FAIL）：
+  由此可见、必然成立、所以答案是、显然等于、因此等于、可以得到、由上可知、结论是
+认知冲突词表（每个 dialogue 块至少 2 处命中）：
+  凭什么、难道、为何、矛盾、不对、偏偏、并非、未必、破绽、疑问
+对话块内禁用宏（答案性内容只能放入 \dlgteacher{...}，教师版专属）：
+  \begin{solution}、\begin{teacherNote}、\fillin、\ansspace
+放置与绑定：
+  sectiondialogue —— \section* 之后、首个实质环境（probchain/microknowledge/knowledgebox）之前，有且仅有一个
+  exampledialogue —— 以 `% dialogue: qid=<ENTRY_QID>` 注释绑定，置于被绑定入口题的 \begin{probchain} 之前；qid 全章唯一
+  unprompted 题前不得配置 exampledialogue
+speaker 轮次上限：
+  sectiondialogue ≤ 8 句（dialogue_max_section_turns，写作目标 4-6 句）
+  exampledialogue ≤ 6 句（dialogue_max_example_turns，写作目标 3-4 句）
+自检命令（提交候选切片前必须自跑通过）：
+  python scripts/check_dialogue.py <self 目录> --sections <SECTION_ID>
+```
+
 若发现跨 section 矛盾，标记 `CROSS-SECTION-BLOCKER` 交主 Agent 处理，不得自行修改其他 section 或全局表格。
 
 执行时遵守以下硬性顺序：先核对叙事锚点、节点编号和原文锚点，再核对前置依赖，再写引例/材料和最小示例，最后写问题与答案。不得先写题目再倒推定义。每个题目只能有一个主要动作；证明题必须保留关键等式和逻辑方向。不能为了“完整题链”添加原文没有教学功能的反例题、迁移题或形式化题。

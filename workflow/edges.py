@@ -206,6 +206,21 @@ def route_after_assemble(state: ShrinkCoursewareState) -> str:
     return "t2_shuffle_options"
 
 
+def route_after_human_review(state: ShrinkCoursewareState) -> str:
+    """WP-11：真人冒烟复核断点的出边路由。
+
+    - HALTED → END（交付节点失败即停机，恢复走 recover）；
+    - T4_HUMAN_REVIEW_PENDING → t4_human_review 自环（缺真人记录时每轮
+      resume 重新挂起，Phase-0 同款人机断点语义）；
+    - 其余（T4_HUMAN_REVIEWED / 幂等直放 / html-only 跳过）→ t4_promote_and_deliver。
+    """
+    if state.get("stage") == "HALTED":
+        return END
+    if state.get("stage") == "T4_HUMAN_REVIEW_PENDING":
+        return "t4_human_review"
+    return "t4_promote_and_deliver"
+
+
 def route_after_shuffle(state: ShrinkCoursewareState) -> str:
     if state.get("stage") == "HALTED":
         return END

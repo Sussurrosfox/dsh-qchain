@@ -348,15 +348,47 @@ class ROUTE03_NoAgentForReviewInfoAndMechanical(NodeBase):
         self.assertEqual(patch["routing_action"], "REPAIR_DETERMINISTIC")
         self.assertNotEqual(patch["routing_action"], "REPAIR_SECTION")
 
+    def test_sec_tokens_keep_underscore_names_and_skip_sec_template(self):
+        # 定位器在途改动（_SEC_NAME_HEAD / _sec_tokens_in_message）的两条意图
+        # 锁定，防后续「修定位」把它们改回去：
+        # ① 下划线节名不被截断：sec_3-02 → sec_3，不得退化成 sec
+        #    （旧 head 正则 sec[0-9A-Za-z]+ 会在下划线处断掉）；
+        # ② 模板名 sec_template 永远不是修复目标（不在 tex2cards.sec_inputs 内）。
+        self.assertEqual(
+            bn._sec_tokens_in_message("student.html: 卡片 sec_3-02 qcm-9 含不支持的宏"),
+            ["sec_3"])
+        self.assertEqual(
+            bn._sec_tokens_in_message("sec_template.tex 的示例锚点不算内容切片"), [])
+        # 无下划线的常规节名不受影响
+        self.assertEqual(
+            bn._sec_tokens_in_message("卡片 sec6-07 qcm-102 选项数量不符"), ["sec6"])
+
     def test_render_source_failure_in_node_repairs_located_section(self):
         with open(os.path.join(self.d, "sec2.tex"), "w", encoding="utf-8") as f:
             f.write(r"$\bigsqcup_i A_i$")
         FakeScriptRunner.gate_reports["build"] = rep("build")
+        # WP-3 后定位只认消息节 token / section_deltas；宏名扫库（GR.5 误路由
+        # 事故根因）已删除。真实 check_render 消息均携带"卡片 secN-XX qcm-NNN"。
         FakeGateRunner.overrides["check_render"] = raw_issue_report(
-            "check_render", ".qc-math 含 KaTeX 不支持的宏 \\bigsqcup")
+            "check_render",
+            "student.html: 卡片 sec2-03 qcm-102 含 KaTeX 不支持的宏 \\bigsqcup")
         patch = bn.node_t3_build(dict(self.state))
         self.assertEqual((patch["routing_action"], patch["repair_target"]),
                          ("REPAIR_SECTION", "sec2"))
+
+    def test_render_source_failure_without_section_token_halts_in_node(self):
+        # GR.5 教训的节点级锁定：消息不带节 token、报告无 section_deltas 时，
+        # 即使盘上每个 sec*.tex 都含该宏，也必须 HALT 宁停不猜，
+        # 绝不许回退到"宏名扫库选首个节"的老路。
+        for sec in ("sec0", "sec1", "sec2", "sec3", "sec4", "sec5", "sec6"):
+            with open(os.path.join(self.d, sec + ".tex"), "w", encoding="utf-8") as f:
+                f.write(r"$\bigsqcup_i A_i$")
+        FakeScriptRunner.gate_reports["build"] = rep("build")
+        FakeGateRunner.overrides["check_render"] = raw_issue_report(
+            "check_render", ".qc-math 含 KaTeX 不支持的宏 \\bigsqcup")
+        patch = bn.node_t3_build(dict(self.state))
+        self.assertEqual(patch["routing_action"], "HALT")
+        self.assertIsNone(patch.get("repair_target"))
 
     def test_compare_review_item_is_human_review_not_agent(self):
         issue = iss.normalize_issue(

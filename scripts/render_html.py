@@ -197,6 +197,10 @@ def render_card(card, version, page_no, total, ctx):
 
     # ---- 卡体 ----
     body = ['<div class="qc-card-body">']
+    if card.get("subhead_html"):
+        # 二级小标题（切片内 \subsection*）：与节标题分属两个层级，
+        # 不参与罗马数字编号，也不进目录抽屉。
+        body.append('<h3 class="qc-subhead">%s</h3>' % card["subhead_html"])
     if card.get("lead_html"):
         body.append('<p class="qc-lead">%s</p>' % card["lead_html"])
     if kind == "section":

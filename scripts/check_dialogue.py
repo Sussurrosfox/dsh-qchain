@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-TOOL_VERSION = "1.4"
+TOOL_VERSION = "1.5"
 r"""
 check_dialogue.py — 对话层（sectiondialogue / exampledialogue）结构与泄露检查
 
@@ -63,10 +63,23 @@ check_dialogue.py — 对话层（sectiondialogue / exampledialogue）结构与�
       派 sec*.tex 专员，但违规本体在 coverage-map.md，派发单白名单永远
       写不了覆盖表）；消息文案与小节名 evidence 保持不变。
 
+  WP-6 修复（v1.5）：
+  18. CLI 新增 `--sections secN[,secM]` 作用域限定（T2 对话预检入口）：
+      仍读全工程（hook 对账、qid 全章唯一、全局状态需要全量视野），但只
+      报告作用域内小节的问题——`secN.tex:` 前缀命中才保留；全局/配置类
+      问题（coverage-map 缺失、配置矛盾等）返修单白名单写不了，仍归
+      t3 全量门禁按既定路由处理。作用域模式下不因「全部小节均无对话块」
+      提前返回——整层缺失对话正是 T2 预检要抓的头号事故形态。无参调用
+      的行为与报告字段完全不变（1.4 兼容）。
+  19. 禁宏词表 FORBIDDEN_*_MACROS、断言标志词 _PREMATURE_RESOLUTION_WORDS、
+      冲突触发词 _CONFLICT_WORDS_LIST 全部改为元组真源 + join 出 regex
+      （对齐 _SUSPENSION_WORDS 的 A18-3 模式）：prompt 烘焙与防漂移测试
+      都从这些常量逐字取词，regex 语义不变。
+
   未使用对话层的旧工程（无任何对话块）一律通过，行为完全不变。
 
 退出码: 0=通过, 1=发现问题, 2=缺少依赖或输入。
-用法: python check_dialogue.py [工作目录] [--json PATH]
+用法: python check_dialogue.py [工作目录] [--sections secN[,secM]] [--json PATH]
 """
 import argparse
 import os
@@ -84,9 +97,15 @@ from gen_config import load_config  # noqa: E402
 import evidence  # noqa: E402
 
 DIALOGUE_ENVS = ("sectiondialogue", "exampledialogue")
-# 对话块内禁止出现的答案性内容（\dlgteacher 是唯一合法的教师专属通道）
+# 对话块内禁止出现的答案性内容（\dlgteacher 是唯一合法的教师专属通道）。
+# WP-6：宏名以元组为唯一真源（begin 环境宏 / 独立 token 宏分开列），
+# regex 由元组 join 生成——prompt 烘焙与 test_dialogue_preflight 防漂移
+# 断言都从这里逐字取词（对齐 _SUSPENSION_WORDS 的 A18-3 模式）。
+FORBIDDEN_BEGIN_MACROS = ("solution", "teacherNote")
+FORBIDDEN_TOKEN_MACROS = ("fillin", "ansspace")
 FORBIDDEN_IN_DLG = re.compile(
-    r"\\begin\{(?:solution|teacherNote)\}|\\fillin\b|\\ansspace\b")
+    r"\\begin\{(?:%s)\}|\\(?:%s)\b"
+    % ("|".join(FORBIDDEN_BEGIN_MACROS), "|".join(FORBIDDEN_TOKEN_MACROS)))
 SPEAKER = re.compile(r"\\speaker\{")
 # 注释标记：绑定 qid / 单节关闭
 DLG_QID = re.compile(r"^\s*%\s*dialogue:\s*qid=([^\s%]+)")
@@ -573,8 +592,13 @@ _SUSPENSION_WORDS = (
 )
 _SUSPENSION_INDICATORS = re.compile("|".join(_SUSPENSION_WORDS))
 _SUSPENSION_HINT = "/".join(_SUSPENSION_WORDS)
-_PREMATURE_RESOLUTION = re.compile(
-    r"由此可见|必然成立|所以答案是|显然等于|因此等于|可以得到|由上可知|结论是")
+# WP-6：断言标志词（过早收束黑名单）同样以元组为唯一真源 + join 出 regex，
+# 词序保持 1.4 原序（regex 语义与错误文案取词均不变）。
+_PREMATURE_RESOLUTION_WORDS = (
+    "由此可见", "必然成立", "所以答案是", "显然等于",
+    "因此等于", "可以得到", "由上可知", "结论是",
+)
+_PREMATURE_RESOLUTION = re.compile("|".join(_PREMATURE_RESOLUTION_WORDS))
 
 
 def _iter_speaker_speeches(b, lines):
@@ -687,8 +711,13 @@ def check_suspension_ending(name, b, lines, problems):
 
 
 # 规则 C：认知冲突密度检测
-_CONFLICT_WORDS = re.compile(
-    r"凭什么|难道|为何|矛盾|不对|偏偏|并非|未必|破绽|疑问")
+# WP-6：触发词表以元组为唯一真源 + join 出 regex（词序保持 1.4 原序），
+# docstring、prompt 烘焙与防漂移测试同源取词。
+_CONFLICT_WORDS_LIST = (
+    "凭什么", "难道", "为何", "矛盾", "不对", "偏偏",
+    "并非", "未必", "破绽", "疑问",
+)
+_CONFLICT_WORDS = re.compile("|".join(_CONFLICT_WORDS_LIST))
 _MIN_CONFLICT_COUNT = 2
 
 
@@ -720,11 +749,54 @@ def check_conflict_density(name, b, lines, problems):
             % (name, b["start"], b["env"], _MIN_CONFLICT_COUNT, found))
 
 
-def check(workdir):
+#: WP-6：小节问题前缀（`secN.tex:` 或 `secN.tex:行:`）；作用域过滤按它裁剪。
+_SEC_PREFIX = re.compile(r"^(sec[0-9A-Za-z_-]+)\.tex")
+
+
+def _scope_filter(problems, scoped):
+    """WP-6：只保留作用域内小节的问题（`secN.tex:` 前缀命中才保留）。
+
+    全局/配置类问题（无 sec 前缀：coverage-map 缺失、配置矛盾等）与作用域
+    外小节的问题一律剔除——T2 返修单白名单只有 secN.tex，全局问题归
+    t3 全量门禁按既定路由处理。scoped 为 None（无参调用）时原样返回。
+    """
+    if not scoped:
+        return problems
+    out = []
+    for p in problems:
+        m = _SEC_PREFIX.match(p or "")
+        if m and m.group(1) in scoped:
+            out.append(p)
+    return out
+
+
+def _parse_scope(sections):
+    """WP-6：--sections 参数 → 小节名集合（容忍 `.tex` 后缀与空白）。
+
+    返回 None 表示无有效作用域（调用方按全量处理或直接报错）。
+    """
+    scoped = set()
+    for s in (sections or ()):
+        name = str(s).strip()
+        if name.endswith(".tex"):
+            name = name[:-4]
+        if name:
+            scoped.add(name)
+    return scoped or None
+
+
+def check(workdir, sections=None):
+    """检查对话层；sections=None 为全量检查（行为与 1.4 逐字节一致）。
+
+    WP-6：sections=['secN', ...] 时只报告作用域内小节的问题——仍读全
+    self（hook 对账、qid 全章唯一、全局状态需要全量视野），返回前用
+    _scope_filter 裁剪；全局/配置类问题不进 T2 返修单（白名单写不了）。
+    """
 
     problems = []
     warnings = []
     enabled, cfg = dialogue_config(workdir, problems)
+    scoped = _parse_scope(sections)
 
     inputs = sec_inputs(workdir)
     if inputs is None:
@@ -745,7 +817,10 @@ def check(workdir):
                                if b["env"] == "exampledialogue")}
 
     # ---- 未使用对话层的旧工程：完全沿用旧流程 ----
-    if not all_blocks:
+    # WP-6：作用域模式仅在「对话层未启用」时才走这条早退；「启用但整层
+    # 缺失对话块」必须落进下方主路径逐节检查——整层缺失正是 T2 对话预检
+    # 要抓的头号事故形态（无参调用保持 1.4 原样早退）。
+    if not all_blocks and (scoped is None or enabled is None):
         for name, s in scanned.items():
             for key, off in s["offs"].items():
                 if not off[1]:
@@ -758,7 +833,7 @@ def check(workdir):
                 "未准备好启用对话层时请改回 false，或只列出已改造小节"
                 % ("true" if enabled == "all"
                    else ",".join(sorted(enabled))))
-        return problems, warnings, evidence
+        return _scope_filter(problems, scoped), warnings, evidence
 
     if enabled is None:
         problems.append("存在对话块，但 config.yaml 未启用对话层"
@@ -937,7 +1012,9 @@ def check(workdir):
                 check_suspension_ending(name, b, _lines, problems)
                 check_conflict_density(name, b, _lines, problems)
 
-    return problems, warnings, evidence
+    # WP-6：作用域限定——只返回作用域内小节的问题（无参调用 scoped=None
+    # 时 _scope_filter 原样透传，行为不变）。
+    return _scope_filter(problems, scoped), warnings, evidence
 
 
 #: WP-4（v1.4）：dialogue-hook 承接记录缺失的专属码——coverage-map.md 文件
@@ -983,6 +1060,9 @@ def _item(severity, message):
 def main():
     ap = argparse.ArgumentParser(description="对话层结构与泄露检查")
     ap.add_argument("workdir", nargs="?", default=".")
+    ap.add_argument("--sections", metavar="secN[,secM]",
+                    help="作用域限定（WP-6 T2 对话预检）：只报告指定小节的"
+                         "对话问题；全局/配置类问题仍归全量门禁")
     ap.add_argument("--json", metavar="PATH", help="写入结构化检查结果")
     args = ap.parse_args()
     workdir = os.path.abspath(args.workdir)
@@ -999,7 +1079,17 @@ def main():
                 "evidence": {}})
             print("[check_dialogue] 结构化报告已写入 %s" % args.json)
         return 2
-    problems, warnings, ev = check(workdir)
+
+    # WP-6：--sections 作用域限定。空名/纯空白一律拒绝（宁可显式失败，
+    # 也不静默退化成全量检查——T2 预检的返修单裁剪依赖明确作用域）。
+    sections = None
+    if args.sections is not None:
+        sections = [s.strip() for s in args.sections.split(",")]
+        if not any(sections):
+            print("[check_dialogue] --sections 未给出任何有效小节名: %r"
+                  % args.sections)
+            return 2
+    problems, warnings, ev = check(workdir, sections)
 
     # ---- F05：输入证据摘要（本检查不读 HTML，html_sha256 恒为 null） ----
     manifest = evidence.collect_inputs(workdir)
@@ -1010,9 +1100,13 @@ def main():
         ev["unresolved_inputs"] = manifest["unresolved"]
 
     if args.json:
+        # WP-6：--sections 时报告 scope 增记 sections（无参调用字段不变）。
+        scope = {"workdir": workdir}
+        if sections:
+            scope["sections"] = [s for s in sections if s]
         report = {"schema_version": evidence.SCHEMA_VERSION,
                   "tool": "check_dialogue.py", "tool_version": TOOL_VERSION,
-                  "scope": {"workdir": workdir},
+                  "scope": scope,
                   "input_digest": digest, "html_sha256": None,
                   "status": "fail" if problems else "pass",
                   "issues": ([_item("error", p) for p in problems]
@@ -1028,6 +1122,11 @@ def main():
         for p in problems:
             print("  - " + p)
         return 1
+    if sections:
+        # WP-6：作用域通过——只对作用域小节负责（全工程另有全量门禁）。
+        print("[check_dialogue] 通过：作用域小节（%s）未发现对话问题。"
+              % ",".join(s for s in sections if s))
+        return 0
     if ev["dialogue_blocks"]:
         print("[check_dialogue] 通过：对话块 %d 个（sectiondialogue=%d, "
               "exampledialogue=%d）。"

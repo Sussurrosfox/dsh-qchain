@@ -37,6 +37,7 @@ from ..execution_policy import (
     graph_version_for_profile, policy_digest,
 )
 from ..state import ShrinkCoursewareState
+from ..source_map import scan_source_map
 from . import agent_nodes, mapping_nodes
 
 STAGE_UNIFIED_PLAN = "T1_UNIFIED_PLAN"
@@ -366,16 +367,16 @@ def _validate_group(self_dir: str, inventory: Optional[Dict[str, Any]],
 
 
 def _parse_source_rows(self_dir: str) -> List[Dict[str, str]]:
-    text = _read_text(_abs(self_dir, staged_rel("source-map.md"))) or ""
-    rows: List[Dict[str, str]] = []
-    for line in text.splitlines():
-        match = _SOURCE_ID_RE.match(line)
-        if not match:
-            continue
-        rows.append({"source_id": match.group(1), "output_scope": match.group(2),
-                     "action": match.group(3), "status": match.group(4),
-                     "reason": match.group(5)})
-    return rows
+    """快速通道读 source-map 行：与 F2/F3 共用 workflow/source_map.py。
+
+    此前这里用 `_SOURCE_ID_RE.match(line)` 直接啃行，装饰写法（`**SRC-009**`、
+    `（1）SRC-008`）与 BOM 首行会被静默跳过，与 F2/F3 口径分叉。
+    """
+    text_path = _abs(self_dir, staged_rel("source-map.md"))
+    rows, _issues = scan_source_map(text_path)
+    return [{"source_id": row["source_id"], "output_scope": row["scope"],
+             "action": row["action"], "status": row["status"],
+             "reason": row["reason"]} for row in rows]
 
 
 # ---------------------------------------------------------------------------

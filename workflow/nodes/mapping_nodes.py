@@ -27,28 +27,16 @@ import re
 import sys
 from typing import Dict, Any, List, Optional, Tuple
 from ..state import ShrinkCoursewareState
+from .. import source_map
 from ..adapters.script_runner import ScriptRunner
 from ..adapters.artifact_cache import ArtifactCache, config_digest, prompt_version
 from .agent_nodes import build_request, write_request_file, run_dispatch
 
-# F2 映射契约状态词表（audit §18.4；check_fidelity.py 同源）
-SOURCE_MAP_STATUSES = ("PRESERVED", "EXPLAINED", "BRIDGED",
-                       "EXCLUDED_BY_USER", "PENDING_APPROVAL")
-SOURCE_MAP_ACTIONS = ("PRESERVE", "EXPLAIN", "BRIDGE", "EXTEND")
-_RE_SOURCE_MAP_ROW = re.compile(
-    r"^\s*(SRC-\d+)\s*->\s*(\S+)\s*->\s*(\w+)\s*->\s*(\w+)\s*->\s*(.+?)\s*$")
-# 映射行候选：检测宽松、解析严格。判定映射行必须看「这一行是不是以来源
-# 编号起头的映射行」——只看行内有没有箭头，会把提示词自带的写法说明
-# （「行格式：source_id -> output_scope -> action -> status -> reason」）当成
-# 映射行而报格式错（生产实证：1.4.1 首轮 F2 假阳性，replan 空耗至 HALT）。
-# 但反过来也不能只看「行首正好是 SRC-」：子 Agent 常见的装饰写法（`**SRC-009**`、
-# `（1）SRC-008`、`src-001`、`SRC_007`）也是**本该报格式错**的坏行，若被
-# 跳过就成了静默放过（坏 action/坏 status 不校验、来源单元悄悄脱离映射）。
-# 故：先剥装饰（BOM/缩进/列表符/引用符/编号/强调符）与大小写归一，再判
-# 「SRC 编号 + 行内箭头」；真正的行格式仍由 _RE_SOURCE_MAP_ROW 严格解析。
-_RE_SOURCE_MAP_DECOR = re.compile(
-    r"^(?:[\ufeff\s]|[-*+>]|\(?\d+[.)]|（\d+）|[*_]{1,2})+")
-_RE_SOURCE_MAP_CANDIDATE = re.compile(r"^SRC[-_ ]?\d+.*->", re.IGNORECASE)
+# F2 映射契约状态词表（audit §18.4）：与 F3 忠实性门禁共用
+# workflow/source_map.py 这一份真源，本模块只做别名，避免词表分叉。
+SOURCE_MAP_STATUSES = source_map.STATUSES
+SOURCE_MAP_ACTIONS = source_map.ACTIONS
+_RE_SOURCE_MAP_ROW = source_map.ROW_RE
 
 
 def _execution_policy(self_dir: str) -> Dict[str, Any]:
@@ -142,39 +130,17 @@ def _validate_source_map(self_dir: str, path: Optional[str] = None) -> List[str]
     label = os.path.basename(path) or "source-map.md"
     if not os.path.isfile(path):
         return ["%s 缺失（F2 映射契约要求逐行来源映射）" % label]
+    # 行判定与字段切分统一走 workflow/source_map.py（F2/F3/快速通道同一真源）：
+    # 检测宽松（剥装饰 + 大小写归一 + utf-8-sig）、解析严格（ROW_RE）。
+    _rows, issues = source_map.scan_source_map(path)
     errors: List[str] = []
-    rows = 0
-    # utf-8-sig：子 Agent 可能写出带 BOM 的文件，BOM 会让首行候选门失配。
-    with open(path, "r", encoding="utf-8-sig") as f:
-        for lineno, line in enumerate(f, 1):
-            stripped = line.strip()
-            if not stripped or stripped.startswith(("#", "<!--", "|")):
-                continue
-            if not _RE_SOURCE_MAP_CANDIDATE.match(
-                    _RE_SOURCE_MAP_DECOR.sub("", stripped)):
-                continue  # 说明性文字行（不以来源编号起头，或无箭头分隔）
-            rows += 1
-            m = _RE_SOURCE_MAP_ROW.match(stripped)
-            if not m:
-                errors.append(
-                    "%s:%d 映射行格式应为 "
-                    "SRC-xxx -> output_scope -> action -> status -> reason"
-                    % (label, lineno))
-                continue
-            _, _scope, action, status, _reason = m.groups()
-            if action.upper() not in SOURCE_MAP_ACTIONS:
-                errors.append("%s:%d action=%s 非法（应为 %s）"
-                              % (label, lineno, action,
-                                 "/".join(SOURCE_MAP_ACTIONS)))
-            if status.upper() not in SOURCE_MAP_STATUSES:
-                errors.append("%s:%d status=%s 非法（应为 %s）"
-                              % (label, lineno, status,
-                                 "/".join(SOURCE_MAP_STATUSES)))
-    if rows == 0:
-        errors.append(
-            "%s 没有任何 SRC-xxx 映射行（F2 契约）：每行须以 SRC-编号 起头、"
-            "用 ASCII 箭头 -> 分隔 scope/action/status/reason；写成 markdown "
-            "表格或纯列表项都不算映射行" % label)
+    for issue in issues:
+        lineno = issue.get("line") or 0
+        code = issue.get("code")
+        if code == source_map.ISSUE_NO_ROWS:
+            errors.append("%s %s" % (label, issue["detail"]))
+        else:
+            errors.append("%s:%d %s" % (label, lineno, issue["detail"]))
     return errors
 
 
@@ -338,22 +304,12 @@ def _request_round(state: ShrinkCoursewareState, *, stage: str, role: str,
 def _source_map_brief(self_dir: str) -> List[Dict[str, str]]:
     """source-map.md 的机器可读简报（喂给下游 round 的 context）。"""
     path = os.path.join(self_dir, "source-map.md")
-    rows: List[Dict[str, str]] = []
     if not os.path.isfile(path):
-        return rows
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                m = _RE_SOURCE_MAP_ROW.match(line.strip())
-                if m:
-                    sid, scope, action, status, reason = m.groups()
-                    rows.append({
-                        "source_id": sid, "output_scope": scope,
-                        "action": action, "status": status, "reason": reason,
-                    })
-    except OSError:
-        pass
-    return rows
+        return []
+    rows, _issues = source_map.scan_source_map(path)
+    return [{"source_id": row["source_id"], "output_scope": row["scope"],
+             "action": row["action"], "status": row["status"],
+             "reason": row["reason"]} for row in rows]
 
 
 def node_t1_request_source_audit(state: ShrinkCoursewareState) -> Dict[str, Any]:

@@ -101,6 +101,28 @@ def make_project(root, main_inputs, secs):
     return root
 
 
+def numbered_section(sec_text, numeral):
+    r"""把切片首个 \section* 标题改成流水线约定的「罗马序号 + 空格」形态。
+
+    契约（优先级高于用例，见 prompts/subagent_prompt.md:80）：
+    「小节标题统一以大写罗马数字加空格开头（`I `、`II `、`III `……），
+    形如 \section*{I 小节标题}……严禁使用中文数字（一、二、三）」。
+    check_numbering.py 的 AA 门禁（check_section_numbers，HEAD dde354e 新增）
+    对**多切片**工程强制核对节序号：缺序号即 error（装配后重号的唯一定量
+    防线）。单切片工程该门禁直接跳过，故只有 t_real_build /
+    t_real_build_dialogue 这类双切片用例需要显式编号。
+    """
+    out = []
+    done = False
+    for line in sec_text.split("\n"):
+        if not done and line.startswith("\\section*{"):
+            out.append("\\section*{%s %s" % (numeral, line[len("\\section*{"):]))
+            done = True
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
 SEC_OK = r"""\section*{第一节}
 \begin{microknowledge}[核心定义与记号]
 加法基础。
@@ -272,11 +294,16 @@ def t_fillin_parser():
             if cv.extract_fillin_entries(src) != want]
     report("fillin 三元组解析（V11 选项）", not bad2, str(bad2))
 
-    # 选项序列归一化：剔除合法选项出现，保留选项之外的答案命中
+    # 选项序列归一化：剔除合法选项出现，保留选项之外的答案命中。
+    # 112ca3e：PDF 侧 \fillin 选项渲染为全角 `（甲／乙／丙）`，旧实现只吐
+    # 半角形态 → 选项区从未被抹掉（答案按钮文本漏进学生版泄露扫描）。
+    # 现实现吐全部字形变体；C2 红线：绝不单独吐本空正确选项（"2" 不在列）。
     seqs = cv.option_sequences(r"\fillin[$2$]{15mm}[$2$/$3$/$4$] "
                                r"% \fillin[成立]{15mm}[是/否]")
+    want = ["2/3/4", "(2/3/4)", "（2/3/4）",
+            "2／3／4", "(2／3／4)", "（2／3／4）"]
     report("选项序列归一化（V11）",
-           seqs == ["2/3/4"], str(seqs))
+           seqs == want and "2" not in seqs, str(seqs))
 
 
 def t_fillin_options_gate():
@@ -343,7 +370,12 @@ def t_knowledge_boxes_gate():
             "\\begin{microknowledge}[核心定义与记号]加法。\\end{microknowledge}\n"
             "\\begin{probchain}\n"
             "% qid: t-entry\n"
-            "\\item \\qtype{进入题} 计算 $1+1=\\fillin[$2$]{15mm}[1/2/3/4]。\n"
+            # $ 定界符必须成对：adc70c8 起 check_numbering 的
+            # check_math_delims_balanced 会按整文件未转义 $ 的奇偶性报错。
+            # 旧夹具写成 `$1+1=\fillin[$2$]`（漏掉 `=` 后那个收尾 $），
+            # 整文件 5 个 $ 为奇数 → 门禁正当报错。契约形态见 SEC_OK：
+            # `$1+1=$\fillin[$2$]{15mm}[...]`（公式外再进 \fillin 的答案参数）。
+            "\\item \\qtype{进入题} 计算 $1+1=$\\fillin[$2$]{15mm}[1/2/3/4]。\n"
             "\\ansspace{1cm}\n"
             "\\begin{solution}$2$。\\end{solution}\n"
             "\\begin{teacherNote}观察。\\end{teacherNote}\n"
@@ -781,8 +813,10 @@ def t_real_build_dialogue():
     with tempfile.TemporaryDirectory() as d:
         sec2_old = SEC_OK.replace("第一节", "第二节") \
             .replace("t-entry", "t2-entry").replace("t-identify", "t2-identify")
+        # 双切片工程必须写节序号（check_numbering AA；契约见 numbered_section）
         make_project(d, ["sec1.tex", "sec2.tex"],
-                     {"sec1.tex": SEC_DLG, "sec2.tex": sec2_old})
+                     {"sec1.tex": numbered_section(SEC_DLG, "I"),
+                      "sec2.tex": numbered_section(sec2_old, "II")})
         # 分节逐步改造：只对 sec1 启用对话层
         p = os.path.join(d, "config.yaml")
         with open(p, encoding="utf-8") as f:
@@ -845,10 +879,13 @@ def t_real_build():
         skip("真实构建最小工程（V1/V5 链路）", "缺少 xelatex 或 pdftotext")
         return
     with tempfile.TemporaryDirectory() as d:
-        secs = {"sec1.tex": SEC_OK,
-                "sec2.tex": SEC_OK.replace("第一节", "第二节")
-                .replace("t-entry", "t2-entry").replace("t-identify",
-                                                        "t2-identify")}
+        # 双切片工程必须写节序号（check_numbering AA；契约见 numbered_section）
+        secs = {"sec1.tex": numbered_section(SEC_OK, "I"),
+                "sec2.tex": numbered_section(
+                    SEC_OK.replace("第一节", "第二节")
+                    .replace("t-entry", "t2-entry").replace("t-identify",
+                                                            "t2-identify"),
+                    "II")}
         make_project(d, ["sec1.tex", "sec2.tex"], secs)
         # 流水线纪律：构建前先执行选择题选项随机打乱（t2_shuffle_options 节点）
         r = run("shuffle_options.py", d)

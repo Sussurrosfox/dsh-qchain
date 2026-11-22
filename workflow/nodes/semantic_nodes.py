@@ -73,6 +73,15 @@ REVISE_STATUSES = ("revise",)
 #   revise / needs_evidence                   → 重派写作者返修（author repair）
 REDISPATCH_CHECK_STATUSES = ("missing_result", "invalid_result", "stale_digest")
 
+#: WP-6 对话层预检失败态：语义审读本身已通过，但作用域对话预检
+#: （check_dialogue --sections secN，确定性、秒级）发现问题。不在
+#: REDISPATCH_CHECK_STATUSES 之内 → 图路由与 revise 同路：
+#: REPAIR_SECTION 不带 semantic_repair_target，返修单发给本节写作者，
+#: 对话问题（带行号）并入同一张返修单——不新增预算类型/熔断。
+DIALOGUE_FAIL_STATUS = "dialogue_fail"
+#: 单节并入返修单的对话问题上限（防爆单；超出部分提示用全量命令自查）
+DIALOGUE_REASON_CAP = 8
+
 
 def _semantic_path(self_dir: str, sec: str) -> str:
     return os.path.join(self_dir, CHECK_DIR_REL, f"{sec}.json")
@@ -150,6 +159,71 @@ def _shuffle_lineage_ok(self_dir: str, record_digest: str,
         return check_semantic.shuffle_bound(record_digest, current_digest, edges)
     except Exception:
         return False
+
+
+def dialogue_preflight(self_dir: str, sec: str) -> Tuple[List[str], Optional[str]]:
+    """WP-6 对话层预检：作用域限定跑 check_dialogue（确定性、秒级、进程内）。
+
+    语义审读收尾后逐节调用：对话层问题（结构/末句悬置/冲突词/禁宏/
+    防泄露，带行号）随语义问题并入同一张返修单，一次派发同时修两者。
+    返回 (problems, error)：error 非 None 表示预检本身不可用（导入或
+    运行异常），调用方留痕后跳过——对话层终检 t3 全量门禁仍兜底，
+    不新增熔断。
+    """
+    try:
+        import sys
+        if _SCRIPTS_DIR not in sys.path:
+            sys.path.insert(0, _SCRIPTS_DIR)
+        import check_dialogue
+    except Exception as exc:  # 导入失败 ≠ 对话没问题：fail-open，留痕跳过
+        return [], f"check_dialogue 导入失败: {exc}"
+    try:
+        problems, _warnings, _evidence = check_dialogue.check(self_dir, [sec])
+    except Exception as exc:
+        return [], f"check_dialogue 作用域检查异常: {exc}"
+    return list(problems), None
+
+
+def _dialogue_preflight_merge(
+    self_dir: str,
+    scopes: List[str],
+    failures: Dict[str, str],
+    history: List[str],
+) -> Dict[str, List[str]]:
+    """WP-6：对本轮已求值的 scope 逐节跑对话预检，返回 {sec: [问题…]}。
+
+    只预检有求值基础的 scope：语义 ok（对话问题独立触发返修）与
+    revise/needs_evidence/派发失败态（对话问题并入同一张返修单）。
+    REDISPATCH_CHECK_STATUSES 失败态本轮跳过——补派审读后内容不变，
+    下一轮求值落地后自然补上；预检异常 fail-open 记 history 后跳过。
+    """
+    out: Dict[str, List[str]] = {}
+    for sec in scopes:
+        if not sec:
+            continue
+        if failures.get(sec) in REDISPATCH_CHECK_STATUSES:
+            continue  # 补派优先：本轮无求值基础，对话问题留给补派轮
+        problems, error = dialogue_preflight(self_dir, sec)
+        if error is not None:
+            history.append(f"T2 Check: {sec} 对话预检不可用，本轮跳过（{error}）")
+            continue
+        if problems:
+            out[sec] = problems
+    return out
+
+
+def _dialogue_note(sec: str, problems: List[str]) -> str:
+    """对话问题并入返修单的展示文本（WP-6，两处共用）。
+
+    截断至 DIALOGUE_REASON_CAP 防爆单；超出部分提示返修专员用
+    作用域命令自查，保证信息不丢失。
+    """
+    shown = problems[:DIALOGUE_REASON_CAP]
+    note = "；".join(shown)
+    if len(problems) > len(shown):
+        note += (f"；另 {len(problems) - len(shown)} 项见 "
+                 f"check_dialogue --sections {sec}")
+    return note
 
 
 def _projection_problems(self_dir: str, data: Dict[str, Any]) -> Tuple[bool, List[str]]:
@@ -254,12 +328,28 @@ def semantic_gate_verdict(
 
     verdict: PASS / REVISE / BLOCK——BLOCK 表示缺结果/摘要过期/schema
     非法，主控必须补派审读而非放行。
+
+    WP-6：语义 PASS 后追加作用域对话预检（check_dialogue --sections，
+    确定性、秒级）。对话违规 → REVISE，返修单 reason 携带对话问题+行号
+    （section_nodes 侧 REVISE 一律路由写作者返修，无需改动）。多节批次
+    中 join 层只修首个失败节，其余节的对话问题在此逐节收口——每节提交
+    前必过本闸。预检自身不可用时 fail-open 放行（t3 全量对话门禁兜底，
+    不新增熔断）。
     """
     digest = _section_digest(self_dir, sec)
     if digest is None:
         return "BLOCK", f"切片 {sec}.tex 缺失，无法进行语义审读绑定"
     status, detail = evaluate_checker_result(self_dir, sec, digest)
     if status == "ok":
+        problems, error = dialogue_preflight(self_dir, sec)
+        if error is not None:
+            # 预检不可用 ≠ 对话没问题：fail-open 放行，t3 对话门禁兜底。
+            return "PASS", ""
+        if problems:
+            return ("REVISE",
+                    "对话层预检未通过（check_dialogue --sections，"
+                    "规则同 t3 对话门禁）: 对话预检未通过: "
+                    + _dialogue_note(sec, problems))
         return "PASS", ""
     if status in REDISPATCH_CHECK_STATUSES:
         return "BLOCK", f"语义审读硬前置未满足（{status}）: {detail}"
@@ -291,6 +381,8 @@ def _build_check_requests(
     batch: List[str],
     batch_id: str,
     cfg: Dict[str, Any],
+    *,
+    dry_run: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     parents = _parent_dispatch_ids(state)
     requests: List[Dict[str, Any]] = []
@@ -302,6 +394,9 @@ def _build_check_requests(
             f"严格按 prompts/semantic_check_prompt.md 的 schema 输出审读结果 JSON，"
             f"只写 .pd/semantic/{sec}.json，不得修改候选切片或其他任何文件。"
             f"审读绑定：section_digest 必须原样回填 {digest}。"
+            f"配套检查说明：审读收尾时本节还会运行确定性对话层预检"
+            f"（check_dialogue --sections {sec}：结构、末句悬置、冲突词、"
+            f"禁用宏、防泄露，规则同 t3 对话门禁），其结果不占你的审读范围。"
         )
         req = build_request(
             state,
@@ -317,6 +412,9 @@ def _build_check_requests(
                 "section_text": _section_text(self_dir, sec),
                 "parent_dispatch_id": parents.get(sec, ""),
                 "user_spec": state.get("user_spec", {}),
+                # WP-6：返修产物复检同样会跑作用域对话预检；审读员据此
+                # 知晓检查范围（对话规则详见 subagent_prompt.md 对话层硬规则）。
+                "dialogue_preflight": f"check_dialogue --sections {sec}",
             },
             scope=sec,
             batch_id=batch_id,
@@ -326,6 +424,10 @@ def _build_check_requests(
             max_retries=int(cfg.get("max_retries") or 2),
             retry_class="transient",
         )
+        if dry_run:
+            # WP-10 探针：只构建不落盘（供 pin_batch 与既有批次逐请求对账）
+            requests.append(req)
+            continue
         req_ref = write_request_file(self_dir, req)
         lines.append(f"T2 Check: 派发 {sec} 语义审读单 (派发单: {req_ref})")
         requests.append(req)
@@ -402,7 +504,20 @@ def node_t2_plan_check(state: ShrinkCoursewareState) -> Dict[str, Any]:
         }
 
     cfg = _load_dispatch_config(self_dir, state.get("run_scope") or "")
-    batch_id = f"bat-t2-check-{uuid.uuid4().hex[:8]}"
+
+    # WP-10 内容钉死：审读批重建前先探既有未派发批次，内容签名一致 → 复用
+    # 既有 batch_id 与盘上派发单；签名不一致（候选摘要真变了）→ 照旧重建。
+    pin = agent_evidence.pin_batch(
+        self_dir,
+        stage="T2_CHECK",
+        run_id=str(state.get("run_id") or ""),
+        probe_build=lambda bid: _build_check_requests(
+            state, self_dir, batch, bid, cfg, dry_run=True)[0],
+    )
+    if pin is not None:
+        batch_id = str(pin["batch_id"])
+    else:
+        batch_id = f"bat-t2-check-{uuid.uuid4().hex[:8]}"
 
     # 建池先于计划落盘：min_parallelism 按真实并行度承诺（任务8）
     _pool = _get_pool(
@@ -410,8 +525,21 @@ def node_t2_plan_check(state: ShrinkCoursewareState) -> Dict[str, Any]:
     _effective_limit = _pool.effective_concurrency if _pool is not None else None
     _worker_caps = _pool.worker_capabilities if _pool is not None else {}
 
-    requests, build_lines = _build_check_requests(
-        state, self_dir, batch, batch_id, cfg)
+    if pin is not None:
+        requests = list(pin["requests"])
+        build_lines = [
+            "T2 Check: 审读批内容未变，钉死复用既有批次 %s（%d 份派发单"
+            "沿用盘上文件，不重建）" % (batch_id, len(requests))]
+        if pin.get("refreshed"):
+            build_lines.append(
+                "T2 Check: 钉死复用按证据台账刷新 %d 份派发单 status"
+                % len(pin["refreshed"]))
+        if pin.get("superseded"):
+            build_lines.append(
+                "T2 Check: 同内容历史批次 %s 已标记取代" % ",".join(pin["superseded"]))
+    else:
+        requests, build_lines = _build_check_requests(
+            state, self_dir, batch, batch_id, cfg)
     history.extend(build_lines)
 
     plan_disk = _disk_plan(
@@ -455,6 +583,9 @@ def node_t2_plan_check(state: ShrinkCoursewareState) -> Dict[str, Any]:
             sections=list(batch),
             required_scope_count=plan_disk.get("required_scope_count"),
             dispatch_contract_version=plan_disk.get("dispatch_contract_version"),
+            # WP-10：计划重写后同步刷新索引 plan_digest；内容签名留档供审计。
+            extra={"content_signature": agent_evidence.batch_content_signature(
+                requests)},
         )
         history.append(f"T2 Check: 已写批次索引（batch_id={batch_id}）")
     except ValueError as exc:
@@ -544,7 +675,12 @@ def node_t2_dispatch_check(state: ShrinkCoursewareState) -> Dict[str, Any]:
     cfg = plan.get("dispatch_config") or _load_dispatch_config(self_dir)
     pool = _get_pool(
         batch_id, cfg["max_concurrency"], cfg["timeout_seconds"], cfg["max_retries"])
-    for req in requests:
+    pending, skipped = agent_evidence.split_pending_requests(self_dir, requests)
+    if skipped:
+        history.append(
+            "T2 Check: 跳过 %d 个已完成语义审读单（证据在案）：%s"
+            % (len(skipped), ", ".join(skipped)))
+    for req in pending:
         pool.submit(req)
 
     stats = pool.stats()
@@ -839,6 +975,33 @@ def node_t2_join_check(state: ShrinkCoursewareState) -> Dict[str, Any]:
             % (batch_id, warning["code"], warning["declared"], warning["observed"],
                warning["serial_reason_code"], warning["serial_reason_source"]))
 
+    # ---- WP-6：对话层确定性预检（语义收尾后逐节，check_dialogue --sections）
+    # 只读、秒级；对话问题（带行号）并入本节同一张返修单，语义+对话一次修完。
+    # 度量与并发判定已在上方完成，本段不改变 dispatch_metrics 口径。
+    # 补派优先：本批存在缺结果/过期审读时跳过本轮预检（补派轮求值落地后
+    # 自然补上），避免「写作者返修 + 补派审读」混合补丁的既有路由歧义。
+    dlg_scopes = [str(req.get("scope") or "") for req in requests]
+    dlg_problems: Dict[str, List[str]] = {}
+    if any(status in REDISPATCH_CHECK_STATUSES
+           for status in failures.values()):
+        history.append(
+            f"T2 Check: 批次 {batch_id} 存在缺结果/过期审读（补派优先），"
+            f"本轮跳过对话预检；补派轮求值落地后自然补上")
+    else:
+        dlg_problems = _dialogue_preflight_merge(
+            self_dir, dlg_scopes, failures, history)
+    for sec, problems in dlg_problems.items():
+        note = _dialogue_note(sec, problems)
+        if sec in ok_scopes:
+            ok_scopes.remove(sec)
+            failures[sec] = DIALOGUE_FAIL_STATUS
+            details[sec] = f"对话预检未通过: {note}"
+        else:
+            details[sec] = f"{details.get(sec, '')}；对话预检未通过: {note}"
+        history.append(
+            f"T2 Check: {sec} 对话预检发现 {len(problems)} 个问题"
+            f"（check_dialogue --sections {sec}，已并入返修单）")
+
     if failures:
         repair_target = next(
             (sec for sec in expected_sections if sec in failures), None)
@@ -855,11 +1018,19 @@ def node_t2_join_check(state: ShrinkCoursewareState) -> Dict[str, Any]:
         history.append(
             f"T2 Check: 批次 {batch_id} 存在未通过审读（{detail}），转入返修"
             + (f"（父子链 {parent_note}）" if parent_note else ""))
+        # WP-6：纯对话失败（语义审读全部通过）不得伪装成「语义审读未通过」
+        # ——返修专员据此对准「修什么」；混合批次沿用语义前缀，
+        # 对话问题已通过 details[sec] 并入同一张返修单。
+        semantic_fail = any(
+            status != DIALOGUE_FAIL_STATUS for status in failures.values())
+        reason_head = (
+            "语义审读未通过" if semantic_fail
+            else "对话层预检未通过（check_dialogue --sections，规则同 t3 对话门禁）")
         patch: Dict[str, Any] = {
             "routing_action": "REPAIR_SECTION",
             "repair_target": repair_target,
             "repair_reason": (
-                f"语义审读未通过: {detail}"
+                f"{reason_head}: {detail}"
                 + (f"；父子链 {parent_note}" if parent_note else "")),
             "stage": "REPAIR_LOOP",
             "dispatch_results": results,

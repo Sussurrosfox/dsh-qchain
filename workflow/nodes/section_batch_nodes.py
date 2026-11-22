@@ -1468,6 +1468,7 @@ def _build_requests(
     *,
     source_chars: Optional[Dict[str, int]] = None,
     prompt_chars: Optional[Any] = None,
+    dry_run: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[List[str]], List[str]]:
     """为批次内每一**批**节建派发单（C5：一个作者写 1–2 个相邻节）。
 
@@ -1480,8 +1481,11 @@ def _build_requests(
     ``source_chars``：逐节来源字符数（缺省按 ``state["section_sources"]``
     实测），用于 ``writer_batch_max_source_chars`` 预算；超限只拆批，不截断。
     ``prompt_chars``：可选的 prompt 预算度量回调（见 ``plan_writer_batches``）。
+    ``dry_run``（WP-10 内容钉死）：只构建派发单、不写盘、无 pdstate 副作用，
+    供 ``agent_evidence.pin_batch`` 以候选 batch_id 重建探针与既有批次对账；
+    正式派发必须走默认 False 路径。
     """
-    runner = ScriptRunner(self_dir)
+    runner = None if dry_run else ScriptRunner(self_dir)
     requests: List[Dict[str, Any]] = []
     lines: List[str] = []
 
@@ -1495,16 +1499,17 @@ def _build_requests(
         batch, cfg, source_chars=source_chars, prompt_chars=prompt_chars)
 
     for group in groups:
-        for sec in group:
-            code_st, out_st, err_st = _ensure_task_ready_and_start(
-                self_dir, sec, runner)
-            if code_st == 0:
-                lines.append(
-                    f"T2 Dispatch: pdstate.py 已为 {sec} 创建独占 attempt 并就绪")
-            else:
-                lines.append(
-                    "T2 Dispatch: pdstate.py start %s 提示: %s"
-                    % (sec, (out_st or err_st).strip()))
+        if not dry_run:
+            for sec in group:
+                code_st, out_st, err_st = _ensure_task_ready_and_start(
+                    self_dir, sec, runner)
+                if code_st == 0:
+                    lines.append(
+                        f"T2 Dispatch: pdstate.py 已为 {sec} 创建独占 attempt 并就绪")
+                else:
+                    lines.append(
+                        "T2 Dispatch: pdstate.py start %s 提示: %s"
+                        % (sec, (out_st or err_st).strip()))
 
         req = build_request(
             state,
@@ -1517,12 +1522,38 @@ def _build_requests(
         req["success_stage"] = "T2_SECTIONS_STAGED"
         req["success_history"] = (
             "T2: %s 切片已由派发池完成" % "+".join(group))
+        if dry_run:
+            requests.append(req)
+            continue
         write_request_file(self_dir, req)
         lines.append(
             "T2 Dispatch: %s 已纳入批次 %s（派发单: %s）"
             % ("+".join(group), batch_id, req["request_ref"]))
         requests.append(req)
     return requests, groups, lines
+
+
+def _pinned_task_starts(self_dir: str, groups: List[List[str]]) -> List[str]:
+    """钉死复用路径的 pdstate 副作用（与 ``_build_requests`` 重建路径一致）。
+
+    WP-10：内容钉死复用盘上派发单时不重建请求，但 pdstate 的任务注册与
+    独占 attempt 启动必须与重建路径完全同型——钉死只省「换 id 重写派发单」，
+    不省任何状态机纳管动作。
+    """
+    runner = ScriptRunner(self_dir)
+    lines: List[str] = []
+    for group in groups:
+        for sec in group:
+            code_st, out_st, err_st = _ensure_task_ready_and_start(
+                self_dir, sec, runner)
+            if code_st == 0:
+                lines.append(
+                    f"T2 Dispatch: pdstate.py 已为 {sec} 创建独占 attempt 并就绪")
+            else:
+                lines.append(
+                    "T2 Dispatch: pdstate.py start %s 提示: %s"
+                    % (sec, (out_st or err_st).strip()))
+    return lines
 
 
 def _plan_request_entry(req: Dict[str, Any], batch_id: str) -> Dict[str, Any]:
@@ -2147,7 +2178,23 @@ def node_t2_plan_dispatch(state: ShrinkCoursewareState) -> Dict[str, Any]:
 
     batch_size = min(cfg["max_concurrency"] * cfg["batch_window"], len(remaining))
     batch = remaining[:batch_size]
-    batch_id = f"bat-t2-{uuid.uuid4().hex[:8]}"
+
+    # WP-10 内容钉死：重建批次前先探既有未派发批次——内容签名一致 → 复用
+    # 既有 batch_id 与盘上派发单（不换 id、不重写请求文件），修复 resume
+    # 在未派发边界反复重建导致工具侧 STALE_OR_AMBIGUOUS_BATCH 与孤儿
+    # pending 派发单的事故；签名不一致（输入摘要真变了）→ pin 为 None，
+    # 走下方原样重建路径。
+    pin = agent_evidence.pin_batch(
+        self_dir,
+        stage="T2",
+        run_id=str(state.get("run_id") or ""),
+        probe_build=lambda bid: _build_requests(
+            state, self_dir, batch, bid, cfg, source_assets, dry_run=True)[0],
+    )
+    if pin is not None:
+        batch_id = str(pin["batch_id"])
+    else:
+        batch_id = f"bat-t2-{uuid.uuid4().hex[:8]}"
 
     # 建池先于派发计划落盘：真实并行度受 worker 能力声明压薄
     # （任务8，= min(档位并发, 声明的 max_concurrency)），计划须按真实
@@ -2172,8 +2219,29 @@ def node_t2_plan_dispatch(state: ShrinkCoursewareState) -> Dict[str, Any]:
     # (requests, groups, history_lines)。groups 与 requests 一一对应，是门禁
     # 「请求数 = 声明批次」的事实来源。
     try:
-        requests, writer_groups, build_lines = _build_requests(
-            state, self_dir, batch, batch_id, cfg, source_assets)
+        if pin is not None:
+            # WP-10 钉死复用：沿用盘上派发单（含既有 dispatch_id），仅维持
+            # pdstate 注册/独占 attempt 副作用与重建路径同型；请求 status 已
+            # 按证据台账刷新（已完成→completed 痕迹，未完成→保持 pending）。
+            requests = list(pin["requests"])
+            writer_groups = [
+                list(_request_scopes_module().request_scopes(req))
+                for req in requests]
+            build_lines = _pinned_task_starts(self_dir, writer_groups)
+            build_lines.append(
+                "T2 Dispatch: 批次内容未变，钉死复用既有批次 %s（%d 份派发单"
+                "沿用盘上文件，不重建）" % (batch_id, len(requests)))
+            if pin.get("refreshed"):
+                build_lines.append(
+                    "T2 Dispatch: 钉死复用按证据台账刷新 %d 份派发单 status"
+                    % len(pin["refreshed"]))
+            if pin.get("superseded"):
+                build_lines.append(
+                    "T2 Dispatch: 同内容历史批次 %s 已标记取代（孤儿派发单"
+                    "status 不再误导排障）" % ",".join(pin["superseded"]))
+        else:
+            requests, writer_groups, build_lines = _build_requests(
+                state, self_dir, batch, batch_id, cfg, source_assets)
     except WriterBatchError as exc:
         # 单节就超预算时精确失败：绝不截断原文凑进一次请求
         detail = exc.detail or str(exc)
@@ -2236,6 +2304,11 @@ def node_t2_plan_dispatch(state: ShrinkCoursewareState) -> Dict[str, Any]:
             sections=list(batch),
             required_scope_count=plan_disk.get("required_scope_count"),
             dispatch_contract_version=plan_disk.get("dispatch_contract_version"),
+            # WP-10：计划重写后同步刷新索引 plan_digest（钉死复用场景下工具侧
+            # STALE_OR_AMBIGUOUS_BATCH 摘要校验因此恒可通过）；内容签名留档
+            # 供排障与审计。
+            extra={"content_signature": agent_evidence.batch_content_signature(
+                requests)},
         )
         history.append(f"T2 Dispatch: 已写批次索引（batch_id={batch_id}）")
     except ValueError as exc:
@@ -2333,7 +2406,13 @@ def node_t2_dispatch_sections(state: ShrinkCoursewareState) -> Dict[str, Any]:
         cfg["timeout_seconds"],
         cfg["max_retries"],
     )
-    for req in requests:
+    pending, skipped = agent_evidence.split_pending_requests(self_dir, requests)
+    if skipped:
+        history.append(
+            "T2 Dispatch: 批次 %s 跳过 %d 个已完成派发单（证据在案，重放会"
+            "触发 attested_mismatch）：%s"
+            % (batch_id, len(skipped), ", ".join(skipped)))
+    for req in pending:
         pool.submit(req)
 
     # 任务4：dispatch 节点只做校验/提交/记录，绝不调 join——

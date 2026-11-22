@@ -346,7 +346,7 @@ test('PARSEL-02d 错批次号 → BATCH_NOT_FOUND；缺派发单 → BATCH_REQUE
   }
 });
 
-test('PARSEL-02e 计划摘要不符（过期索引）→ STALE_OR_AMBIGUOUS_BATCH', async () => {
+test('PARSEL-02e 计划摘要不符（过期索引）→ 只记口径说明、按索引继续派发', async () => {
   const { root, selfDir } = mkProject('sel-stale');
   const guard = installWriteGuard(root);
   try {
@@ -357,9 +357,13 @@ test('PARSEL-02e 计划摘要不符（过期索引）→ STALE_OR_AMBIGUOUS_BATC
     const calls = [];
     const tool = await loadTool(calls, replyFromRequests(requests));
     const res = await tool.execute({ self_dir: selfDir, batch_id: batchId }, {});
-    assert.equal(res.success, false);
-    assert.match(res.report, /STALE_OR_AMBIGUOUS_BATCH/);
-    assert.equal(calls.length, 0);
+    // 2026-11-22 口径变更：plan_rel 指向**共享可变**的 .pd/dispatch-plan.json，
+    // 旧索引的 plan_digest 必然失配；摘要失配不再是阻断理由（否则产物齐全的旧批次
+    // 永远派不出去）。批次归属以索引 request_ids 为权威，只用 note 提示不可核验。
+    assert.equal(res.success, true);
+    assert.match(res.report, /计划摘要与索引不符/);
+    assert.doesNotMatch(res.report, /STALE_OR_AMBIGUOUS_BATCH/);
+    assert.equal(calls.length, 1, '摘要失配不得阻断派发');
     assert.deepEqual(guard.blocked, []);
   } finally {
     guard.restore();

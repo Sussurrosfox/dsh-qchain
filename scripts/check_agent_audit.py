@@ -19,9 +19,17 @@ r"""check_agent_audit.py — 多 Agent 证据链门禁审计（q_audit.md 根因
                                未配 model_map 时这是默认形态，独立审读在模型层不存在
   REVIEWER_ROUTE_UNRECORDED    （WARN）验收证据没记录生效路由，无法核对模型层分离
 
-superseded 规则：旧派发单的产物若已由另一条证据台账（不同 dispatch_id、
-status ok、摘要与盘面一致）重新认证（典型场景：返修环重派），则该旧派发单
-的缺失/失配只记 WARNING——历史台账不再与当前盘面对应不是违规。
+superseded 规则（WP-8.2 写者统一）：旧派发单的产物若已由**任一合法写者**重新
+覆盖当前盘面摘要——另一条 ok 证据台账（返修环重派）、引擎修复台账
+（``.pd/repairs/*.result.json`` 的 ``written[].after_sha256``；RC-2 引擎
+patch_artifact 是合法写者，只是它此前不被本门禁消费 → 历史现场 5 ERROR 挂死
+交付门禁、图内无自救路径）、或真人批准的人工登记（``.pd/manual-edits.json``，
+``attested_by`` 为准、兼容事故现场旧字段名 ``edited_by``）——则该旧派发单的
+缺失/失配只记 WARNING（消息注明 superseded-by-engine/manual、台账名与批准
+人）。「更晚时间」的判据 = **登记摘要与盘面当前摘要一致**：证据既已判
+stale（摘要与盘面不符），登记行描述的就是当前盘面状态，自然晚于该证据；
+仅当某 artifact 当前摘要**无任何**合法写者覆盖（无 agent ledger、无引擎、
+无人工）才保留 ERROR——「没人合法写过当前盘面」是必须 FAIL 的。
 
 逃生阀：``config.yaml`` 的 ``agent_dispatch.allow_unattested: true`` 时，
 EVIDENCE_MISSING 降级为 warning（只 WARN 不 FAIL）；EVIDENCE_NOT_OK /
@@ -64,6 +72,12 @@ CACHE_REUSE_LEDGER_REL = ".pd/artifact-cache/reuse-ledger.json"
 CACHE_REUSE_UNVERIFIED = "CACHE_REUSE_UNVERIFIED"
 CACHE_REUSE_DRIFT = "CACHE_REUSE_DRIFT"
 CACHE_LEDGER_CORRUPT = "CACHE_LEDGER_CORRUPT"
+
+#: 引擎修复结果台账目录（WP-8.2：patch_artifact.py --json 落盘的写者登记）
+REPAIRS_DIR_REL = ".pd/repairs"
+#: 人工登记台账（WP-8.2：真人批准的登记是合法写者；attested_by 为准，
+#: 兼容事故现场旧字段名 edited_by）
+MANUAL_EDITS_REL = ".pd/manual-edits.json"
 
 #: T4 验收批次 ID 前缀（创审分离比对时排除验收阶段自身证据）
 T4_BATCH_PREFIX = "bat-t4"
@@ -162,6 +176,91 @@ def _load_cache_ledger(self_dir):
         return {"entries": [], "corrupt": True}
     return {"entries": [e for e in data["entries"] if isinstance(e, dict)],
             "corrupt": False}
+
+
+def _index_engine_writers(self_dir, disk_sha_of):
+    """WP-8.2：索引引擎修复台账里「覆盖盘面当前摘要」的写者记录。
+
+    扫描 ``.pd/repairs/*.result.json``（patch_artifact.py --json 落盘的引擎
+    台账），``written[]`` 里每条 ``{path, after_sha256}`` 记一次引擎写盘。
+    只有 after_sha256 与盘面当前摘要**一致**的条目才算「覆盖当前 digest」
+    ——引擎改过、但之后又被别人改回去的产物，这份旧台账不再背书（由更新的
+    写者负责）。比较用字面 sha256 相等（引擎写的是精确字节，不走
+    shuffle_bound/盖章剥离那套 agent 工作流容差）。
+
+    坏 JSON / 显式 ``ok=false`` 的台账整份跳过（patch_artifact 只在全部
+    op 成功后才落盘，``ok`` 缺失的旧台账宽容接受）。返回
+    ``{rel: {"ledger": 台账文件名, "after_sha256": …, "applied_at": …}}``。
+    """
+    out = {}
+    d = os.path.join(self_dir, *REPAIRS_DIR_REL.split("/"))
+    if not os.path.isdir(d):
+        return out
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".result.json"):
+            continue
+        data = _load_json(os.path.join(d, name))
+        if data is None or data.get("ok") is False:
+            continue
+        written = data.get("written")
+        if not isinstance(written, list):
+            continue
+        for w in written:
+            if not isinstance(w, dict):
+                continue
+            rel = str(w.get("path") or "").replace("\\", "/")
+            after = str(w.get("after_sha256") or "")
+            if not rel or not after:
+                continue
+            if disk_sha_of(rel) is None or str(disk_sha_of(rel)) != after:
+                continue
+            out.setdefault(rel, {
+                "ledger": name,
+                "after_sha256": after,
+                "applied_at": str(data.get("applied_at") or ""),
+            })
+    return out
+
+
+def _index_manual_writers(self_dir, disk_sha_of):
+    """WP-8.2：索引人工登记台账里「覆盖盘面当前摘要」的写者记录。
+
+    ``.pd/manual-edits.json``：``{schema_version, edits: [{artifact|section,
+    digest, reason, attested_by|edited_by}]}``——登记摘要与盘面当前摘要一致
+    才算覆盖（同引擎口径：登记行描述的就是当前盘面状态）。``section`` 字段
+    兼容事故现场旧形态（``section: sec4`` → ``sec4.tex``）。返回
+    ``{rel: {"approver": …, "reason": …}}``。
+    """
+    data = _load_json(os.path.join(self_dir, *MANUAL_EDITS_REL.split("/")))
+    if data is None:
+        return {}
+    edits = data.get("edits")
+    if not isinstance(edits, list):
+        return {}
+    out = {}
+    for e in edits:
+        if not isinstance(e, dict):
+            continue
+        rel = str(e.get("artifact") or e.get("path") or "").replace("\\", "/")
+        if not rel:
+            sec = str(e.get("section") or "")
+            if sec:
+                rel = ("%s.tex" % sec).replace("\\", "/")
+        digest = str(e.get("digest") or "")
+        if not rel or not digest:
+            continue
+        if disk_sha_of(rel) is None or str(disk_sha_of(rel)) != digest:
+            continue
+        out.setdefault(rel, {
+            "approver": str(e.get("attested_by") or e.get("edited_by")
+                           or "未署名"),
+            "reason": str(e.get("reason") or ""),
+        })
+    return out
 
 
 def verify_cache_reuse_ledger(self_dir, attested_current=None):
@@ -358,6 +457,34 @@ def audit_agent_evidence(workdir, allow_unattested=None):
             if _is_digest_match(ev_sha, disk_cache[rel], rel):
                 attested_current.setdefault(rel, set()).add(eid)
 
+    # WP-8.2 写者统一：合法写者三来源——其他 ok 证据（返修重派）、引擎修复
+    # 台账（patch_artifact 的 .pd/repairs/*.result.json）、人工登记
+    # （.pd/manual-edits.json）。「更晚时间」的判据 = 登记摘要与盘面当前摘要
+    # 一致：证据既已判 stale（摘要与盘面不符），登记行描述的就是当前盘面
+    # 状态，自然晚于该证据——RC-2 引擎改过的文件不再永久 EVIDENCE_STALE。
+    def _disk_sha(rel):
+        if rel not in disk_cache:
+            disk_cache[rel] = evidence.sha256_file(os.path.join(self_dir, rel))
+        return disk_cache[rel]
+
+    engine_current = _index_engine_writers(self_dir, _disk_sha)
+    manual_current = _index_manual_writers(self_dir, _disk_sha)
+
+    def _coverage_note(rels, exclude_id):
+        """WP-8.2：拼接 superseded 覆盖来源说明（消息可读、台账可追溯）。"""
+        parts = []
+        if any(attested_current.get(rel, set()) - {exclude_id} for rel in rels):
+            parts.append("已被后续派发 superseded")
+        engines = sorted({engine_current[r]["ledger"]
+                          for r in rels if r in engine_current})
+        if engines:
+            parts.append("superseded-by-engine（台账 %s）" % ", ".join(engines))
+        approvers = sorted({manual_current[r]["approver"]
+                            for r in rels if r in manual_current})
+        if approvers:
+            parts.append("superseded-by-manual（批准人 %s）" % ", ".join(approvers))
+        return parts
+
     errors, warnings = [], []
     dispatches = []
     checked = {
@@ -366,6 +493,8 @@ def audit_agent_evidence(workdir, allow_unattested=None):
         "attested": 0,
         "unattested": 0,
         "superseded": 0,
+        "superseded_engine": 0,
+        "superseded_manual": 0,
         "cached": 0,
     }
 
@@ -395,19 +524,24 @@ def audit_agent_evidence(workdir, allow_unattested=None):
         stale = sorted(rel for rel, sha in disk.items()
                        if sha is not None and ev is not None
                        and not _is_digest_match((ev.get("output_digests") or {}).get(rel), sha, rel))
+        # WP-8.2：合法写者三来源——其他 ok 证据 / 引擎修复台账 / 人工登记。
+        # stale 每个 rel 至少有一个来源覆盖当前盘面摘要才算 superseded；
+        # 全部无覆盖（无 agent ledger、无引擎、无人工）才保留 ERROR。
         superseded = (
             all(bool(attested_current.get(rel, set()) - {dispatch_id})
+                or rel in engine_current or rel in manual_current
                 for rel in stale)
             if stale else False
         )
         if ev is None and artifacts:
-            # 产物是否已被另一条证据台账认证（返修重派场景）。
+            # 产物是否已被任一合法写者覆盖（返修重派 / RC-2 引擎 / 人工）。
             # 卡13：必须是 all，且按**声明的全部产物**遍历——缺一件盘面产物、
-            # 或有一件产物没有别的台账认证，这条派发单就不算 superseded；
+            # 或有一件产物没有任何合法写者覆盖，这条派发单就不算 superseded；
             # 绝不允许 any(...) 用一个成功产物给整批背书。
             superseded = all(
                 bool(disk.get(rel))
-                and bool(attested_current.get(rel, set()) - {dispatch_id})
+                and (bool(attested_current.get(rel, set()) - {dispatch_id})
+                     or rel in engine_current or rel in manual_current)
                 for rel in artifacts
             )
 
@@ -421,9 +555,16 @@ def audit_agent_evidence(workdir, allow_unattested=None):
                 _record("EVIDENCE_MISSING", detail, dispatch_id, "warning")
                 checked["unattested"] += 1
             elif superseded:
-                _record("EVIDENCE_MISSING", detail + "（已被后续派发 superseded）",
+                note = _coverage_note(artifacts, dispatch_id) \
+                    or ["已被后续写者 superseded"]
+                _record("EVIDENCE_MISSING",
+                        detail + "（%s）" % "；".join(note),
                         dispatch_id, "warning")
                 checked["superseded"] += 1
+                if any(rel in engine_current for rel in artifacts):
+                    checked["superseded_engine"] += 1
+                if any(rel in manual_current for rel in artifacts):
+                    checked["superseded_manual"] += 1
             else:
                 _record("EVIDENCE_MISSING", detail, dispatch_id)
             dispatches.append({"dispatch_id": dispatch_id, "stage": stage,
@@ -449,9 +590,16 @@ def audit_agent_evidence(workdir, allow_unattested=None):
             detail = (f"派发单 {dispatch_id}（{stage}/{scope}）的证据摘要与盘面"
                       f"不符（证据落盘后产物被改写）: " + ", ".join(stale))
             if superseded:
-                _record("EVIDENCE_STALE", detail + "（已被后续派发 superseded）",
+                note = _coverage_note(stale, dispatch_id) \
+                    or ["已被后续写者 superseded"]
+                _record("EVIDENCE_STALE",
+                        detail + "（%s）" % "；".join(note),
                         dispatch_id, "warning")
                 checked["superseded"] += 1
+                if any(rel in engine_current for rel in stale):
+                    checked["superseded_engine"] += 1
+                if any(rel in manual_current for rel in stale):
+                    checked["superseded_manual"] += 1
             else:
                 _record("EVIDENCE_STALE", detail, dispatch_id)
         if not missing and not stale:

@@ -76,6 +76,13 @@ RE_TOKEN = re.compile(
     r"|\\practicemode\s*\{([^{}]*)\}"                # 6=练习模式
     r"|(\\speaker)(?=\s*\{)"                        # 7=对话台词（参数另行扫描）
     r"|\\input\s*\{([^{}]*)\}"                       # 8=引用（备用）
+    # 9=切片内二级小标题（\subsection*{...} / \subsection{...}）。
+    # 背景：切片契约只允许 \section*，但忠实还原源 md 的多级节结构时写作侧
+    # 会用 \subsection*；旧实现把它当未知行内宏 → 学生 HTML 里出现
+    # "\subsection*{...}" 源码文本（check_html 报未转换的行内宏）。
+    # 处理：登记为“小标题”，挂到下一张卡片顶部渲染为 <h3 class="qc-subhead">，
+    # PDF 侧仍由 LaTeX 原生渲染 \subsection*，两版结构一致。
+    r"|\\subsection\s*\*?\s*\{((?:[^{}]|\{[^{}]*\})*)\}"
 )
 RE_CTRL = re.compile(r"\\([a-zA-Z]+)\*?")
 
@@ -991,8 +998,24 @@ class SecParser:
         self._card_no = 0
         self.stem_open = False   # 当前文本是否属于题目题干区
         self.between_buf = []    # 题间区域文本（下一个题目的引导）
+        self.pending_subhead = None  # 待挂载的二级小标题 HTML（\subsection*）
 
     # ---- 卡片工厂 ----
+    def _take_subhead(self, card):
+        """把待挂载的二级小标题 HTML 挂到 card 顶部（一次性消费）。
+
+        题卡（kind=question）由 g==3 的 \\item 分支**内联构造**，不经
+        new_card()；若只在 new_card() 里消费，\\subsection* 会顺延到本节
+        之后第一张经 new_card() 建出的卡片——曾把「复合函数的高阶偏导数
+        与变量替换」（sec2.tex:261）挂到本节结论卡而非起始题卡
+        （验收 issue sec2-i09）。两处共用本方法，保证「标题跟着它后面
+        的第一张卡片走」。
+        """
+        if self.pending_subhead:
+            card["subhead_html"] = self.pending_subhead
+            self.pending_subhead = None
+        return card
+
     def new_card(self, kind, line):
         self._card_no += 1
         card = {"id": "%s-%02d" % (self.sec, self._card_no),
@@ -1007,6 +1030,7 @@ class SecParser:
                 for msg in ctx.issues:
                     self.issues.append("%s:%d: %s" % (self.sec, line, msg))
             self.pending_lead = []
+        self._take_subhead(card)
         self.cards.append(card)
         return card
 
@@ -1364,6 +1388,9 @@ class SecParser:
                             self.issues.append("%s:%d: %s"
                                                % (self.sec, q["source_line"], msg))
                     self.stem_open = True
+                    # 题卡不经 new_card()，须在此消费待挂载的二级小标题，
+                    # 否则它会顺延到后面第一张经 new_card() 建出的卡片。
+                    self._take_subhead(q)
                     self.cards.append(q)
                     self.cur_question = q
                 elif fr[3].get("parts"):
@@ -1388,6 +1415,24 @@ class SecParser:
                     self.issues.append("%s:%d: %s"
                                        % (self.sec, line_of(idx), msg))
                 self.section_card = card
+
+            elif g == 9:  # \subsection*{title} → 卡片内二级小标题
+                self.finalize_question(line_of(idx))
+                ctx = InlineCtx("sub")
+                html = inline_to_html(m.group(9).strip(), ctx)
+                for msg in ctx.issues:
+                    self.issues.append("%s:%d: %s"
+                                       % (self.sec, line_of(idx), msg))
+                # 与 \section* 不同：不新建节卡（节卡的罗马数字编号由
+                # \section* 独占，二级小标题不参与编号），只挂到紧随其后的
+                # 卡片顶部，学生版/教师版都能看到同一层级结构。
+                # 若当前已处在某个块级环境内（知识卡/题面里的小标题），
+                # 则原位置回灌已渲染 HTML，避免标题被挪到环境之外。
+                if stack:
+                    route_append("\n\n" + rawhtml_wrap(
+                        '<h3 class="qc-subhead">%s</h3>' % html) + "\n\n")
+                else:
+                    self.pending_subhead = html
 
             elif g == 5:  # \qtype{...}
                 if self.cur_question is not None:

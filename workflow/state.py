@@ -56,6 +56,9 @@ class ShrinkCoursewareState(TypedDict, total=False):
         "T4_ACCEPTANCE_PENDING",
         "T4_ACCEPTED",
         "T4_DELIVERED",
+        # WP-11：真人冒烟复核断点（node_t4_human_review，Phase-0 同款人机断点）
+        "T4_HUMAN_REVIEW_PENDING",
+        "T4_HUMAN_REVIEWED",
         "REPAIR_LOOP",
         "HALTED",
         "ABORTED"
@@ -176,7 +179,26 @@ class ShrinkCoursewareState(TypedDict, total=False):
     promoted: bool
     delivery_result: Dict[str, Any]
 
+    # --- WP-11：T4 真人冒烟复核断点（插在验收通过与交付之间）---
+    # node_t4_human_review：缺 .pd/review/smoke/human-review.json → interrupt
+    # 挂起（自环重挂 T4_HUMAN_REVIEW_PENDING）；齐 → 幂等直放。必须在此声明，
+    # 否则 update_state 会静默丢弃未声明键（见 reroute_target 历史教训）。
+    smoke_human_review_passed: bool  # 通过幂等直放旗标（重复进入直接放行）
+    smoke_human_review_skipped: bool  # html-only 交付无 PDF 冒烟图 → 断点跳过
+    human_review: Optional[Dict[str, Any]]  # 通过摘要（reviewer/判定/图像清单）
+    human_review_path: Optional[str]  # 台账相对路径（.pd/review/smoke/human-review.json）
+    human_review_halt: Optional[Dict[str, Any]]  # 挂起 payload（PNG 清单+复核检查单）
+
+    # --- WP-7：对话 hook 引擎自动登记（node_t2_register_hooks）---
+    dialogue_hooks: Optional[Dict[str, Any]]  # 登记结果摘要（worker=engine）
+    # WP-11 能力预检备案（node_t4_plan_review 规划 patch 落盘审计）
+    reviewer_vision_capable: bool  # T4 模型路由是否声明视觉输入
+
     # --- Flow Control & Diagnostics ---
+    # 中断载荷（hook_register_nodes:80 / build_nodes:139 / repair_nodes:36,473 都会写）。
+    # 未声明即被 LangGraph 静默丢弃：消费方（repair_nodes 的自纠判定、pdstate
+    # explain）永远读到 None（2026-11-22 审计，用最小 StateGraph 实测确认）。
+    halt_payload: Optional[Dict[str, Any]]
     routing_action: Literal["PROCEED", "REPAIR_SECTION", "REPLAN", "REDISPATCH_ACCEPTANCE", "HALT"]
     repair_target: Optional[str]
     repair_reason: Optional[str]

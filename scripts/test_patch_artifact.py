@@ -11,6 +11,8 @@ PATCH-06  ensure_table_row 按首列键去重插入，重复键不重复插
 PATCH-07  copy_asset 复制并核对 sha256；源不存在 → 拒绝
 PATCH-08  path 越界（../、绝对路径）→ plan 非法（退出码 2）
 PATCH-09  --dry-run 只报告不落盘；退出码语义 0/1/2
+PATCH-10  --json 台账含 applied_at（UTC ISO，可 fromisoformat 解析）——
+          WP-8.1：引擎台账是 agent_audit 的合法写者来源，须带时间戳
 
 全部用临时目录 + 直接调 main()，不启动流水线、不派 Agent。
 """
@@ -234,6 +236,29 @@ class PatchArtifactTest(unittest.TestCase):
         self.assertEqual(rec["ops"], 1)
         self.assertTrue(rec["written"][0]["changed"])
         self.assertEqual(rec["written"][0]["after_sha256"], sha(self.cov))
+
+    # -- PATCH-10（WP-8.1：写者统一时间戳）--------------------------------
+    def test_json_ledger_has_parseable_utc_applied_at(self):
+        # 引擎台账是 check_agent_audit 的合法写者来源，须自带 applied_at
+        # （UTC ISO 时间戳），供人工追溯与写者登记排序。
+        from datetime import datetime, timezone
+
+        plan = self._plan([{
+            "op": "replace_literal", "path": "coverage-map.md",
+            "expect_before_sha256": sha(self.cov),
+            "old": "SRC-129", "new": "SRC-130", "expect_count": 1}])
+        ledger = os.path.join(self.tmp, "ledger-ts.json")
+        code, _ = self._run(plan, "--json", ledger)
+        self.assertEqual(code, 0)
+        with open(ledger, encoding="utf-8") as f:
+            rec = json.load(f)
+        self.assertIn("applied_at", rec)
+        stamp = datetime.fromisoformat(rec["applied_at"].replace("Z", "+00:00"))
+        self.assertIsNotNone(stamp.tzinfo)
+        self.assertEqual(stamp.utcoffset().total_seconds(), 0)
+        # 是"现在"附近的时间，不是占位符
+        delta = abs((datetime.now(timezone.utc) - stamp).total_seconds())
+        self.assertLess(delta, 600)
 
 
 if __name__ == "__main__":

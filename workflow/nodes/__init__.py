@@ -47,6 +47,10 @@ from .semantic_nodes import (
     node_t2_join_check
 )
 
+# WP-7 / WP-11（Wave-3）：引擎 hook 登记 + 真人复核断点节点
+from .hook_register_nodes import node_t2_register_hooks
+from .human_review_nodes import node_t4_human_review
+
 __all__ = [
     "node_phase0_breakpoint",
     "node_t0_init_scaffold",
@@ -79,5 +83,8 @@ __all__ = [
     "node_t2_join_check",
     "node_t4_plan_review",
     "node_t4_dispatch_review",
-    "node_t4_join_review"
+    "node_t4_join_review",
+    # WP-7 / WP-11（Wave-3）
+    "node_t2_register_hooks",
+    "node_t4_human_review"
 ]

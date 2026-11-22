@@ -55,6 +55,7 @@ import os
 import re
 import sys
 import tempfile
+from datetime import datetime, timezone
 
 OPS = ("replace_literal", "append_section", "ensure_table_row", "copy_asset")
 
@@ -341,15 +342,27 @@ def apply_plan(self_dir: str, plan: dict, dry_run: bool = False) -> dict:
                         "before_sha256": before.get(rel, ""),
                         "after_sha256": sha256_bytes(data),
                         "changed": before.get(rel) != sha256_bytes(data)})
-    return {
+    changed_any = any(bool(it.get("changed", True)) for it in written)
+    ledger = {
         "schema_version": 1,
         "self_dir": self_dir,
         "reason": str(plan.get("reason") or ""),
+        # WP-8.1：每个 op 的 after_sha256 已随 written[] 落盘（patch_artifact
+        # 执行时算出的最终 digest）。applied_at 是引擎写盘时刻（ISO 8601 UTC）
+        # ——check_agent_audit 的「引擎写者对账」以 written[].after_sha256 ==
+        # 盘面当前摘要为准（见 check_agent_audit._index_engine_writers），
+        # applied_at 供人工追溯「这份台账是什么时候写的」。
+        # dry-run 与「所有 op 都 no-op」绝不写 applied_at：否则一份从未
+        # 改过产物（或根本没落盘）的台账也带时间戳，可被当成写盘背书
+        # （2026-11-22 审计）。
         "dry_run": bool(dry_run),
         "ops": len(ops),
         "written": written,
         "ok": True,
     }
+    if changed_any and not dry_run:
+        ledger["applied_at"] = datetime.now(timezone.utc).isoformat()
+    return ledger
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -375,9 +388,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[patch_artifact] [放弃] {exc}", file=sys.stderr)
         return 1
     if args.json:
-        os.makedirs(os.path.dirname(os.path.abspath(args.json)), exist_ok=True)
-        with open(args.json, "w", encoding="utf-8") as f:
+        out = os.path.abspath(args.json)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        # 台账原子写：中途崩不留半份 JSON（产物写盘是原子+自检，台账不该例外）。
+        tmp = out + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(ledger, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, out)
     head = "（dry-run）" if args.dry_run else ""
     print(f"[patch_artifact] {head}应用 {len(ledger['written'])} 个操作:")
     for item in ledger["written"]:

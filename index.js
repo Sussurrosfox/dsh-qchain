@@ -84,6 +84,10 @@ function resolvePythonBin(customBin) {
 
 function runPython(args, cwd, timeoutMs = 180000, pythonBin = 'python', extraEnv = {}) {
   const bin = resolvePythonBin(pythonBin);
+  // -u（无缓冲，2026-11-21 加）：超时被杀时 stdout 里已经写出的部分才拿得到。
+  // 旧实现全缓冲，一旦超时/崩溃，res.stdout 往往是空串，报错只剩一句
+  // "断点恢复失败"，真因全丢。
+  const fullArgs = (Array.isArray(args) && args[0] === '-u') ? args : ['-u'].concat(args);
   return new Promise((resolve) => {
     const env = {
       ...process.env,
@@ -93,7 +97,7 @@ function runPython(args, cwd, timeoutMs = 180000, pythonBin = 'python', extraEnv
     };
     execFile(
       bin,
-      args,
+      fullArgs,
       { cwd, env, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, encoding: 'utf-8' },
       (err, stdout, stderr) => {
         resolve({
@@ -101,7 +105,8 @@ function runPython(args, cwd, timeoutMs = 180000, pythonBin = 'python', extraEnv
           code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
           stdout: stdout ? stdout.trim() : '',
           stderr: stderr ? stderr.trim() : '',
-          error: err ? `${err.message} (bin: ${bin}, cwd: ${cwd}, args: ${JSON.stringify(args)})` : null,
+          timedOut: !!(err && (err.killed || err.signal)),
+          error: err ? `${err.message} (bin: ${bin}, cwd: ${cwd}, args: ${JSON.stringify(fullArgs)})` : null,
         });
       }
     );
@@ -164,37 +169,161 @@ function looksLikeSelfWorkspace(dir) {
   }
 }
 
-/** 定位 self 工作区（显式 → cwd/self → workspaceRegistry → 当前工程/self）。 */
-function resolveSelfWorkspaceDir(ctx, hintSelfDir) {
-  const candidates = [];
-  if (hintSelfDir) {
-    candidates.push(path.isAbsolute(hintSelfDir)
-      ? path.resolve(hintSelfDir)
-      : path.resolve(process.cwd(), hintSelfDir));
+/**
+ * 从任意路径线索（request_ref / input_path / cwd）反推 self 工作区。
+ *
+ * 事故背景（2026-11-20）：qchain_dispatch 缺省探测只试 cwd/self 与
+ * workspaceRegistry 下各工程的 self。宿主 cwd 往往是工程根之外的地方，于是「明明
+ * 传了 self/.pd/agent-requests/xxx.json 却报未解析到待派发请求」——线索本身
+ * 就在工作区里，却没人去读它。
+ */
+function deriveSelfDirFromPath(hintPath) {
+  if (!hintPath) return '';
+  let cur = '';
+  try {
+    cur = path.isAbsolute(hintPath)
+      ? path.resolve(hintPath)
+      : path.resolve(process.cwd(), hintPath);
+  } catch (_) {
+    return '';
   }
-  candidates.push(path.join(process.cwd(), 'self'));
+  try {
+    if (fs.existsSync(cur) && fs.statSync(cur).isFile()) cur = path.dirname(cur);
+  } catch (_) {}
+  for (let depth = 0; depth < 8; depth++) {
+    try {
+      if (looksLikeSelfWorkspace(cur)) return cur;
+    } catch (_) {}
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return '';
+}
+
+/** 有界邻近扫描：cwd / workspaceRegistry 下两层内找工作区（只用于兜底）。 */
+function scanSelfWorkspaceNearby(ctx) {
+  const roots = [];
+  try { roots.push(process.cwd()); } catch (_) {}
   try {
     const registry = ctx?.get?.('workspaceRegistry') || ctx?.workspaceRegistry;
     if (registry && typeof registry.list === 'function') {
       for (const entry of (registry.list() || [])) {
-        if (entry && entry.path) candidates.push(path.join(entry.path, 'self'));
+        if (entry && entry.path) roots.push(entry.path);
       }
     }
   } catch (_) {}
-  candidates.push(path.join(resolveCurrentProjectDir(ctx), 'self'));
-  // A14：隐式候选一律过工作区形态校验（cwd 下的同名 self 不算工作区）；
-  // 显式 hintSelfDir 由用户自己负责、且只要求它是目录，但它不是"隐式"候选，
-  // 绝不能靠"下标 > 0"这种巧合免检（下标会随显式参数是否传入而平移）。
-  const hasExplicit = !!hintSelfDir;
-  for (let i = 0; i < candidates.length; i++) {
-    const c = candidates[i];
+  const found = [];
+  const push = (p) => {
     try {
-      if (!fs.existsSync(c) || !fs.statSync(c).isDirectory()) continue;
-      if (!(hasExplicit && i === 0) && !looksLikeSelfWorkspace(c)) continue;
-      return c;
+      if (!looksLikeSelfWorkspace(p)) return;
+      const abs = path.resolve(p);
+      if (!found.includes(abs)) found.push(abs);
+    } catch (_) {}
+  };
+  for (const root of roots) {
+    let names = [];
+    try {
+      names = fs.readdirSync(root, { withFileTypes: true })
+        .filter((e) => e.isDirectory())
+        .map((e) => e.name)
+        .slice(0, 400);
+    } catch (_) {
+      continue;
+    }
+    for (const name of names) {
+      const child = path.join(root, name);
+      push(child);
+      push(path.join(child, 'self'));
+    }
+  }
+  return found;
+}
+
+/**
+ * 收集 self 工作区候选（显式 → 路径线索反推 → cwd/self → registry → 工程/self）。
+ * 同时供解析与「找不到时把试过的路径全列出来」使用——报错必须能自救。
+ */
+function collectSelfDirCandidates(ctx, hintSelfDir, hintPath) {
+  const out = [];
+  const seen = new Set();
+  const add = (p, explicit) => {
+    if (!p) return;
+    let abs = '';
+    try {
+      abs = path.isAbsolute(p) ? path.resolve(p) : path.resolve(process.cwd(), p);
+    } catch (_) {
+      return;
+    }
+    const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ dir: abs, explicit: !!explicit });
+  };
+  add(hintSelfDir, true);
+  add(hintPath, false);
+  add(process.cwd(), false);
+  add(path.join(process.cwd(), 'self'), false);
+  try {
+    const registry = ctx?.get?.('workspaceRegistry') || ctx?.workspaceRegistry;
+    if (registry && typeof registry.list === 'function') {
+      for (const entry of (registry.list() || [])) {
+        if (entry && entry.path) add(path.join(entry.path, 'self'), false);
+      }
+    }
+  } catch (_) {}
+  add(path.join(resolveCurrentProjectDir(ctx), 'self'), false);
+  return out;
+}
+
+/** 定位 self 工作区（显式 → 路径线索 → cwd → registry → 工程目录 → 有界扫描）。 */
+function resolveSelfWorkspaceDir(ctx, hintSelfDir, hintPath) {
+  const base = collectSelfDirCandidates(ctx, hintSelfDir, hintPath)
+    // 路径线索反推出来的候选必须是真工作区，不能是「碰巧同名」的目录
+    .map((c) => ({ dir: c.dir, explicit: c.explicit }));
+  const derived = [deriveSelfDirFromPath(hintPath), deriveSelfDirFromPath(process.cwd())]
+    .filter(Boolean);
+  // 派生候选插在「显式 self_dir / 路径线索」之后，绝不 unshift 到最前：
+  // 那样会把显式 self_dir 压到后面，宿主 cwd 恰好落在别的 qchain 工作区里时
+  // 就解析到那个旧工程，证据台账与 debug 日志也跟着写错地方（与 A15 同型）。
+  const candidates = base.slice();
+  let pos = (hintSelfDir ? 1 : 0) + (hintPath ? 1 : 0);
+  for (const d of derived) {
+    if (candidates.some((c) => c.dir === d)) continue;
+    candidates.splice(pos, 0, { dir: d, explicit: false });
+    pos += 1;
+  }
+  for (const c of candidates) {
+    try {
+      if (!fs.existsSync(c.dir) || !fs.statSync(c.dir).isDirectory()) continue;
+      // A14：除了显式 self_dir，其余候选一律过工作区形态校验（同名目录不算）。
+      if (!c.explicit && !looksLikeSelfWorkspace(c.dir)) continue;
+      return c.dir;
     } catch (_) {}
   }
+  // 兜底：邻近有界扫描，唯一命中才采信（多个并列 = 歧义，宁可报错让用户指定）
+  const scanned = scanSelfWorkspaceNearby(ctx);
+  if (scanned.length === 1) return scanned[0];
   return '';
+}
+
+/** 找不到工作区时的自救说明：把试过的路径与扫描结果全列出来。 */
+function describeSelfDirSearch(ctx, hintSelfDir, hintPath) {
+  const tried = collectSelfDirCandidates(ctx, hintSelfDir, hintPath).map((c) => c.dir);
+  for (const d of [deriveSelfDirFromPath(hintPath), deriveSelfDirFromPath(process.cwd())]) {
+    if (d && !tried.includes(d)) tried.push(d);
+  }
+  const scanned = scanSelfWorkspaceNearby(ctx);
+  const lines = ['已尝试的 self 工作区路径：'].concat(tried.map((p) => `  - ${p}`));
+  if (scanned.length) {
+    lines.push('邻近扫描命中的工作区：' + scanned.map((p) => `\n  - ${p}`).join(''));
+    if (scanned.length > 1) lines.push('（多个并列，不做猜测，请用 self_dir 显式指定其一）');
+  } else {
+    lines.push('邻近扫描也未发现 qchain 工作区（缺 .pd/ config.yaml / sec*.tex）。');
+  }
+  lines.push('修法：qchain_* 工具一律显式传 self_dir=<工程>/self，'
+    + '或把 request_ref 写成相对 self 的 .pd/agent-requests/<id>.json。');
+  return lines.join('\n');
 }
 
 /**
@@ -498,6 +627,7 @@ function qdResolveBatch(selfDir, batchId) {
   if (!batchId) {
     throw new DispatchSelectionError('BATCH_REQUIRED', 'batch_id 不能为空。');
   }
+  const notes = [];
   // 1) 批次索引（首选，可核对 run/stage/请求集合/计划摘要）
   const index = qdReadJson(qdBatchIndexPath(selfDir, batchId));
   if (index) {
@@ -505,24 +635,30 @@ function qdResolveBatch(selfDir, batchId) {
       throw new DispatchSelectionError('BATCH_INDEX_CONFLICT',
         `批次索引 ${batchId} 内部 batch_id=${index.batch_id} 不符（索引串批/损坏）。`);
     }
+    // 计划摘要核对（2026-11-20 修）：历史上 plan_rel 指向**共享可变**的
+    // .pd/dispatch-plan.json，后续批次一改这个文件旧索引必然失配 →
+    // STALE_OR_AMBIGUOUS_BATCH 让产物齐全的旧批次永远派不出去。
+    // 现在的口径：
+    //   · 索引里的 request_ids 是批次归属的权威事实（不是从计划文件推出来的）；
+    //   · 计划摘要失配/计划缺失只降级为「快照不可核验」并记 note，不阻断派发；
+    //   · 仍然阻断的是：索引内部 batch_id 不符、请求文件缺失、run_id 不一致。
     const planRel = String(index.plan_rel || '');
     if (planRel) {
       const planAbs = path.join(selfDir, planRel);
-      if (!fs.existsSync(planAbs)) {
-        throw new DispatchSelectionError('STALE_OR_AMBIGUOUS_BATCH',
-          `批次 ${batchId} 的计划文件不存在: ${planRel}（疑似过期批次）。`);
-      }
       const digest = String(index.plan_digest || '');
-      if (digest) {
-        const actual = qdSha256File(planAbs);
-        if (actual !== digest) {
-          throw new DispatchSelectionError('STALE_OR_AMBIGUOUS_BATCH',
-            `批次 ${batchId} 的计划摘要不符（计划已被改动，疑似过期/串批）。`);
-        }
+      if (!fs.existsSync(planAbs)) {
+        notes.push(`批次 ${batchId} 的计划文件已不存在: ${planRel}（按索引 request_ids 继续，产物与证据仍按盘面核对）`);
+      } else if (digest && qdSha256File(planAbs) !== digest) {
+        notes.push(`批次 ${batchId} 的计划摘要与索引不符（${planRel} 已被后续批次改写/钉死复用）；`
+          + '按索引 request_ids 继续派发，不再判为过期批次');
       }
     }
     const ids = Array.isArray(index.request_ids) ? index.request_ids : [];
-    return qdLoadBatchRequests(selfDir, batchId, ids, String(index.run_id || ''));
+    if (ids.length === 0) {
+      throw new DispatchSelectionError('BATCH_NOT_FOUND',
+        `批次索引 ${batchId} 没有 request_ids（索引残缺）。`);
+    }
+    return { requests: qdLoadBatchRequests(selfDir, batchId, ids, String(index.run_id || '')), notes };
   }
   // 2) 旧项目兼容：通用计划 + 语义计划里按 batch_id 精确匹配
   const matches = [];
@@ -539,6 +675,7 @@ function qdResolveBatch(selfDir, batchId) {
       `批次 ${batchId} 同时出现在多个计划文件中，归属不明。`);
   }
   const plan = matches[0].plan;
+  notes.push(`批次 ${batchId} 无索引，按旧口径从 ${matches[0].rel} 解析（建议让规划节点补写索引）`);
   const planBatch = String(plan.batch_id || '');
   const reqs = Array.isArray(plan.requests) ? plan.requests : [];
   const ids = reqs
@@ -547,7 +684,64 @@ function qdResolveBatch(selfDir, batchId) {
   if (ids.length === 0) {
     throw new DispatchSelectionError('BATCH_NOT_FOUND', `批次 ${batchId} 的计划中没有请求。`);
   }
-  return qdLoadBatchRequests(selfDir, batchId, ids, String(plan.run_id || ''));
+  return { requests: qdLoadBatchRequests(selfDir, batchId, ids, String(plan.run_id || '')), notes };
+}
+
+/**
+ * 逐单 request_ref 解析（2026-11-21 修）。
+ *
+ * 事故背景：request_ref 原本只按 `path.join(selfDir, request_ref)` 拼一次，
+ * selfDir 猜错时静默返回 []，execute 报「未解析到待派发请求」——用户明明给了
+ * 正确的相对/绝对路径。现在的口径：按 selfDir → 绝对 → cwd → 项目根 → 祖父目录
+ * 依次试；全部不可读时抛 REQUEST_UNREADABLE，并把试过的路径与同名候选全列出来。
+ */
+function qdResolveRequestRef(selfDir, ref) {
+  const raw = String(ref || '').trim();
+  if (!raw) {
+    throw new DispatchSelectionError('REQUEST_REQUIRED', 'request_ref 不能为空。');
+  }
+  const tries = [];
+  const push = (p) => {
+    if (!p) return;
+    let abs = '';
+    try {
+      abs = path.isAbsolute(p) ? path.resolve(p) : path.resolve(process.cwd(), p);
+    } catch (_) {
+      return;
+    }
+    const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+    if (!tries.some((t) => t.key === key)) tries.push({ key, abs });
+  };
+  if (path.isAbsolute(raw)) {
+    push(raw);
+  } else {
+    push(path.join(selfDir, raw));
+    push(path.join(process.cwd(), raw));
+    const parent = path.dirname(selfDir);
+    if (parent && parent !== selfDir) {
+      push(path.join(parent, raw));
+      push(path.join(path.dirname(parent), raw));
+    }
+  }
+  for (const t of tries) {
+    const one = qdReadJson(t.abs);
+    if (one) return one;
+  }
+  // 全部不可读：列出试过的路径 + .pd/agent-requests 下的同名候选，便于自救
+  const base = path.basename(raw);
+  let sameName = [];
+  try {
+    sameName = fs.readdirSync(path.join(selfDir, '.pd', 'agent-requests'))
+      .filter((f) => f === base);
+  } catch (_) {}
+  const lines = [`request_ref 不可读: ${raw}`, '已尝试的路径：']
+    .concat(tries.map((t) => `  - ${t.abs}`));
+  if (sameName.length) {
+    lines.push(`工作区 .pd/agent-requests 下存在同名派发单：${sameName.join(', ')}`);
+  }
+  lines.push('修法：request_ref 用相对 self 工作区的写法（例：.pd/agent-requests/<dispatch_id>.json），'
+    + '或显式传 self_dir=<工程>/self。');
+  throw new DispatchSelectionError('REQUEST_UNREADABLE', lines.join('\n'));
 }
 
 function qdResolveNoArg(selfDir) {
@@ -589,11 +783,7 @@ function qdResolveRequests(selfDir, args) {
       'request_ref 与 batch_id 不能同时提供（二者互斥：整批入口用 batch_id，单请求返修用 request_ref）。');
   }
   if (wantRequest) {
-    const abs = path.isAbsolute(args.request_ref)
-      ? args.request_ref
-      : path.join(selfDir, args.request_ref);
-    const one = qdReadJson(abs);
-    return one ? [one] : [];
+    return { requests: [qdResolveRequestRef(selfDir, args.request_ref)], notes: [] };
   }
   if (wantBatch) {
     return qdResolveBatch(selfDir, String(args.batch_id));
@@ -1038,13 +1228,18 @@ export function apply(ctx, config = {}) {
           cliArgs.push('--execution-profile', args.execution_profile);
         }
 
-        const res = await runPython(cliArgs, proj, 240000, pythonBin);
+        // 超时 30 分钟（2026-11-21 提高；原 240s 会把健康的深水区 resume 误杀，
+        // 而 -u 让部分输出也能落盘）。
+        const res = await runPython(cliArgs, proj, 1800000, pythonBin);
         const combined = [res.stdout, res.stderr].filter(Boolean).join('\n');
         return {
           action: 'run',
           success: res.success,
           code: res.code,
-          output: combined || (res.success ? '流水线启动完成' : `流水线运行出错: ${res.error}`),
+          timedOut: !!res.timedOut,
+          output: combined || (res.success
+            ? '流水线启动完成'
+            : `流水线运行出错 (exit ${res.code}${res.timedOut ? ', 超时' : ''}): ${res.error || '无输出'}`),
         };
       }
 
@@ -1068,13 +1263,19 @@ export function apply(ctx, config = {}) {
           cliArgs.push('--execution-profile', args.execution_profile);
         }
 
-        const res = await runPython(cliArgs, proj, 240000, pythonBin, runnerEnv);
+        const res = await runPython(cliArgs, proj, 1800000, pythonBin, runnerEnv);
         const combined = [res.stdout, res.stderr].filter(Boolean).join('\n');
         return {
           action: 'resume',
           success: res.success,
           code: res.code,
-          output: combined || (res.success ? '流水线已从断点恢复' : `断点恢复失败: ${res.error}`),
+          timedOut: !!res.timedOut,
+          // 失败文案带 exit code + 真因（2026-11-21）：旧版只给 res.error，
+          // 而 resume 的失败往往是 Python 端主动 HALT 后非零退出，真因在
+          // stdout 尾部，只说 "断点恢复失败" 等于把现场扔掉。
+          output: combined || (res.success
+            ? '流水线已从断点恢复'
+            : `断点恢复失败 (exit ${res.code}${res.timedOut ? ', 超时' : ''}): ${res.error || '无输出，检查 .pd/reports 与 .langgraph 日志'}`),
         };
       }
 
@@ -1718,40 +1919,15 @@ export function apply(ctx, config = {}) {
       render: (_args, value) => [{ type: 'text', text: value.report }],
     },
     async execute(args, exec) {
-      const baseDir = resolveCurrentProjectDir(ctx, args.self_dir || args.request_ref);
-      // ---- self_dir 探测：args.self_dir → cwd/self → workspaceRegistry[0]/self ----
-      const selfDir = (() => {
-        const candidates = [];
-        if (args.self_dir) {
-          candidates.push(path.isAbsolute(args.self_dir)
-            ? path.resolve(args.self_dir)
-            : path.resolve(process.cwd(), args.self_dir));
-        }
-        candidates.push(path.join(process.cwd(), 'self'));
-        try {
-          const registry = ctx?.get?.('workspaceRegistry') || ctx?.workspaceRegistry;
-          if (registry && typeof registry.list === 'function') {
-            for (const entry of (registry.list() || [])) {
-              if (entry && entry.path) candidates.push(path.join(entry.path, 'self'));
-            }
-          }
-        } catch (_) {}
-        candidates.push(path.join(baseDir, 'self'));
-        // A14：隐式候选必须是真工作区（cwd 下同名 self 不算）。注意不能写成
-        // "i > 0"——显式 self_dir 不存在时 cwd/self 就是下标 0，那种写法会
-        // 把它当成显式输入免检，A14 直接失效。
-        const hasExplicit = !!args.self_dir;
-        for (let i = 0; i < candidates.length; i++) {
-          const c = candidates[i];
-          try {
-            if (!fs.existsSync(c) || !fs.statSync(c).isDirectory()) continue;
-            if (!(hasExplicit && i === 0) && !looksLikeSelfWorkspace(c)) continue;
-            return c;
-          } catch (_) {}
-        }
-        return '';
-      })();
-
+      // ---- self_dir 探测（2026-11-21 重写）----------------------------------
+      // 候选顺序：显式 self_dir → request_ref/input_path 线索反推 → cwd → cwd/self
+      //   → workspaceRegistry/*/self → 工程根/self → 有界邻近扫描（唯一命中才采信）。
+      // 旧实现只看 cwd 与注册表，用户给相对路径线索时必然猜错（「明明传了
+      // self/.pd/agent-requests/xxx.json 却报未解析到待派发请求」）。找不到时
+      // 必须把试过的路径全列出来——报错要能自救。
+      const pathHint = String(args.request_ref || args.input_path || args.input_file || '');
+      const selfDir = resolveSelfWorkspaceDir(ctx, args.self_dir, pathHint);
+      const notes = [];
       const fail = (msg) => ({
         success: false,
         self_dir: selfDir || '',
@@ -1759,23 +1935,28 @@ export function apply(ctx, config = {}) {
         ok: 0,
         failed: 0,
         results: [],
-        report: `❌ ${msg}`,
+        report: `❌ ${msg}${notes.length ? '\n' + notes.join('\n') : ''}`,
       });
       if (!selfDir) {
-        return fail('未找到 self/ 工作区目录（请用 self_dir 参数显式指定）。');
+        return fail('未找到 self/ 工作区目录。\n' + describeSelfDirSearch(ctx, args.self_dir, pathHint));
       }
 
       // ---- 解析待派发请求 -------------------------------------------------
       // 批次索引优先 / 语义计划兼容 / 绝不扫描全部历史 pending（任务20，C12.2）。
       // 选择失败一律带 code 显式返回，不静默退化为「全量 pending 派发」。
-      let requests;
-      try {
-        requests = qdResolveRequests(selfDir, args);
-      } catch (err) {
-        if (err && err.code) {
-          return fail(`[${err.code}] ${err.message}`);
+      let requests = [];
+      {
+        let resolved;
+        try {
+          resolved = qdResolveRequests(selfDir, args);
+        } catch (err) {
+          if (err && err.code) {
+            return fail(`[${err.code}] ${err.message}`);
+          }
+          throw err;
         }
-        throw err;
+        requests = Array.isArray(resolved) ? resolved : (resolved.requests || []);
+        if (resolved && Array.isArray(resolved.notes)) notes.push(...resolved.notes);
       }
 
       try {
@@ -1783,15 +1964,7 @@ export function apply(ctx, config = {}) {
           `selfDir: ${selfDir}\nargs: ${JSON.stringify(args)}\nrequests: ${requests.length}\n`, 'utf8');
       } catch (_) {}
       if (requests.length === 0) {
-        return {
-          success: false,
-          self_dir: selfDir,
-          dispatched: 0,
-          ok: 0,
-          failed: 0,
-          results: [],
-          report: '未解析到待派发请求（request_ref/batch_id 无匹配，或 .pd/agent-requests 下无 status=pending 的派发单）。',
-        };
+        return fail('未解析到待派发请求（request_ref/batch_id 无匹配，或 .pd/agent-requests 下无 status=pending 的派发单）。');
       }
 
       // P1：逐单 request_ref 调用时给出「可批量化」提示（判定口径见 qdBatchHint）
@@ -3008,6 +3181,7 @@ export function apply(ctx, config = {}) {
           + ` ｜ 宿主能力: ${capabilityNote}`,
         ...(batchHint ? [batchHint] : []),
         ...(concurrencyNote ? [concurrencyNote] : []),
+        ...(notes.length ? ['口径说明（不阻断，仅供核对）:', ...notes.map((n) => `  - ${n}`)] : []),
         ...(batchObservation
           ? [`并发观测（口径 ${batchObservation.observed_scope}，仅宿主调用窗口）:`
             + ` 峰值在飞 ${batchObservation.peak_observed_host_in_flight}`

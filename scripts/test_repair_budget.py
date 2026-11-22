@@ -7,6 +7,9 @@ REPAIR-01  连续失败最多执行约定修复次数（legacy 每 scope 3、fas
 REPAIR-02  同一产物摘要 + 同一问题指纹第二次检测到 → HALT(no_progress)。
 REPAIR-03  中断恢复保留次数；某节门禁成功只解除“未解决标记”，不清别节/全局累计。
 REPAIR-04  运输 attempt / 覆盖 replan 与内容修复计数互相独立；内容失败不在同 prompt 重试。
+REPAIR-06  WP-9（fix-plan-20261119）事务化记账：安排即预留（计入限额口径
+           committed + active reserved）、派发成功确认提交、误派/真空置/恢复
+           丢单三类预留作废退款（幂等、审计轨迹保留、不碰指纹与 by_cause）。
 
 只使用临时目录、mock 的 run_dispatch、假 GateRunner、MemorySaver；不启动真实流水线、
 不派发真实 Agent、不读令牌。
@@ -29,6 +32,7 @@ if PLUGIN_ROOT not in sys.path:
 from langgraph.checkpoint.memory import MemorySaver  # noqa: E402
 
 from workflow import graph as wf_graph  # noqa: E402
+from workflow import recovery as rec  # noqa: E402
 from workflow import repair_budget as rb  # noqa: E402
 from workflow.nodes import repair_nodes  # noqa: E402
 
@@ -548,6 +552,247 @@ class REPAIR05_BudgetByCause(LoopBase):
                          "不占额度不等于可以无限重试同一个原因")
         self.assertEqual(self.state["repair_halt"]["halt_reason"],
                          rb.NO_PROGRESS)
+
+
+# ---------------------------------------------------------------------------
+# REPAIR-06（WP-9：reserve-commit-void 事务化记账，fix-plan-20261119）
+# ---------------------------------------------------------------------------
+
+class REPAIR06_TransactionalBudget(LoopBase):
+    """安排即预留（计入限额）；成功提交；三类注定不消费的预留作废退款。
+
+    旧契约（创建即扣费、永不退）在旧测试里只是隐含语义、没有正面断言，
+    因此 REPAIR-01..05 的全部不变量测试原样保留；本类只断言新契约。
+    """
+
+    def _no_change_dispatch(self):
+        """mock run_dispatch：真实 no-change HALT 形状（含 dispatch_results）。"""
+        def _rd(state, req, *, success_stage, success_history):
+            self.calls.append(req["dispatch_id"])
+            results = dict(state.get("dispatch_results") or {})
+            results[req["dispatch_id"]] = {
+                "status": "no_change", "unchanged": list(req["artifacts"])}
+            return {
+                "stage": "HALTED", "routing_action": "HALT",
+                "error_message": (f"派发 {req['dispatch_id']} 的产物未发生变化: "
+                                   f"{', '.join(req['artifacts'])}"),
+                "dispatch_results": results,
+                "history": list(state.get("history", [])),
+            }
+        return _rd
+
+    def test_reserve_counts_toward_limit_without_commit(self):
+        """限额口径 = committed + active reserved：在途预留未提交也照烧额度。"""
+        st = {"self_dir": self.d, "history": [], "repair_attempt_log": []}
+        for i in range(3):
+            plan = rb.plan_repair(st, "sec1", f"variant {i}", f"digest-{i}",
+                                  artifact="sec1.tex")
+            self.assertEqual(plan["action"], "SCHEDULE")
+            st.update(plan["patch"])
+            # 调用方追加 log 条目（镜像 repair_section），刻意【不 commit】
+            st["repair_attempt_log"] = list(st["repair_attempt_log"]) + [
+                rb.attempt_log_entry(
+                    "sec1", st["repair_attempts_by_scope"]["sec1"],
+                    st["repair_attempts_total"], f"dwp-reserve-{i}",
+                    plan["fingerprint"], f"digest-{i}", f"variant {i}")]
+        plan4 = rb.plan_repair(st, "sec1", "variant 3", "digest-3",
+                               artifact="sec1.tex")
+        self.assertEqual(plan4["action"], "HALT")
+        self.assertEqual(plan4["halt"]["halt_reason"], rb.BUDGET_EXHAUSTED,
+                         "在途 reserved 必须计入限额（防刷单绕限）")
+        self.assertEqual(
+            plan4["halt"]["attempt_states"]["scope"],
+            {"reserved": 3, "committed": 0, "voided": 0},
+            "repair_halt 载荷带 committed/voided 分解")
+
+    def test_round_commits_reservation_on_success(self):
+        """派发成功（产物已变化）→ 该单预留钉死为 committed，计数不变。"""
+        self.dispatch_patch()
+        self.assertEqual(self.round("sec1", "variant 0")[0], "OK")
+        log = self.state["repair_attempt_log"]
+        self.assertEqual(len(log), 1)
+        self.assertEqual(log[0]["status"], rb.ATTEMPT_COMMITTED)
+        self.assertEqual(self.state["repair_attempts_by_scope"], {"sec1": 1},
+                         "提交不重复计费：计数与预留时一致")
+        self.assertEqual(self.state["repair_attempts_total"], 1)
+
+    def test_true_no_change_without_report_voids_reservation(self):
+        """真空置（报告没有携带可修问题）→ 预留作废退款，不再白扣额度。"""
+        self.state.update({"routing_action": "REPAIR_SECTION",
+                           "repair_target": "sec1", "repair_reason": "内容问题",
+                           "stage": "REPAIR_LOOP"})
+        p1 = repair_nodes.node_repair_section(self.state)
+        self.state.update(p1)
+        with mock.patch.object(repair_nodes, "run_dispatch",
+                               self._no_change_dispatch()):
+            p2 = repair_nodes.node_repair_await(self.state)
+        self.assertEqual(p2["stage"], "HALTED", "真空置仍按 no-change 停机")
+        entry = p2["repair_attempt_log"][0]
+        self.assertEqual(entry["status"], rb.ATTEMPT_VOIDED)
+        self.assertTrue(entry["voided"])
+        self.assertEqual(entry["void_reason"], rb.VOID_NO_CHANGE_TRUE)
+        self.assertEqual(p2["repair_attempts_by_scope"], {}, "预留已释放回限额")
+        self.assertEqual(p2["repair_attempts_total"], 0)
+        self.assertTrue(any("真空置" in h for h in p2["history"]),
+                        "退款必须留 history 审计线")
+
+    def test_no_change_reported_on_target_itself_is_true_vacancy_void(self):
+        """报告定位回目标自身（真没修好，非误路由）→ 同样按真空置退款。"""
+        self.state.update({
+            "routing_action": "REPAIR_SECTION", "repair_target": "sec1",
+            "repair_reason": "渲染质量门禁未通过: REJECT", "stage": "REPAIR_LOOP",
+            "render_gate": {
+                "gate_name": "check_render", "status": "REJECT",
+                "raw_report": {"issues": [{
+                    "code": "RENDER_MATH_BROKEN", "severity": "error",
+                    "message": "sec1.tex 数学段损坏", "scope": "sec1"}]}}})
+        p1 = repair_nodes.node_repair_section(self.state)
+        self.state.update(p1)
+        self.assertTrue(p1["pending_dispatch"]["context"]["report_issues"])
+        with mock.patch.object(repair_nodes, "run_dispatch",
+                               self._no_change_dispatch()):
+            p2 = repair_nodes.node_repair_await(self.state)
+        self.assertEqual(p2["stage"], "HALTED")
+        self.assertEqual(p2["repair_attempt_log"][0]["void_reason"],
+                         rb.VOID_NO_CHANGE_TRUE,
+                         "target ∈ 引用集 → TRUE no-change（WP-13 守卫镜像）")
+        self.assertEqual(p2["repair_attempts_total"], 0)
+
+    def test_void_is_idempotent_and_committed_is_not_refundable(self):
+        """作废幂等（不重复退）；committed 单不受 void 影响、不得复活。"""
+        e1 = rb.attempt_log_entry("sec1", 1, 1, "dsp-a", "fp", "dg", "reason a")
+        e2 = rb.attempt_log_entry("sec1", 2, 2, "dsp-b", "fp", "dg", "reason b")
+        st = {"repair_attempt_log": [dict(e1), dict(e2)],
+              "repair_attempts_by_scope": {"sec1": 2},
+              "repair_attempts_total": 2}
+        st.update(rb.commit_repair(st, "dsp-b")["patch"])  # e2 → committed
+        v1 = rb.void_repair(st, "dsp-a", rb.VOID_MISROUTED)
+        self.assertEqual(v1["action"], "voided")
+        st.update(v1["patch"])
+        self.assertEqual(st["repair_attempts_by_scope"], {"sec1": 1},
+                         "只退被作废的预留，committed 单不受影响")
+        self.assertEqual(st["repair_attempts_total"], 1)
+        # 重复 void / void committed / commit 已 voided → 一律 noop
+        self.assertEqual(rb.void_repair(st, "dsp-a", rb.VOID_MISROUTED)["action"],
+                         "noop", "重复作废不得重复退款")
+        self.assertEqual(
+            rb.void_repair(st, "dsp-b", rb.VOID_MISROUTED)["action"],
+            "noop", "committed 单不可作废退款")
+        self.assertEqual(rb.commit_repair(st, "dsp-a")["action"],
+                         "noop", "已作废的预留不得复活成 committed")
+        self.assertEqual(st["repair_attempts_by_scope"], {"sec1": 1})
+        # 条目不物理删除：审计轨迹保留
+        self.assertEqual(len(st["repair_attempt_log"]), 2)
+        self.assertTrue(st["repair_attempt_log"][0]["voided"])
+        self.assertEqual(st["repair_attempt_log"][0]["void_reason"],
+                         rb.VOID_MISROUTED)
+
+    def test_legacy_log_entry_without_status_is_committed_shim(self):
+        """旧日志无 status 字段 → 视同 committed：不退、不重复提交。"""
+        legacy = {"scope": "sec1", "attempt": 1, "total": 1,
+                  "dispatch_id": "dsp-old", "fingerprint": "f", "cause": "content",
+                  "input_digest": "d", "reason": "old"}
+        st = {"repair_attempt_log": [legacy],
+              "repair_attempts_by_scope": {"sec1": 1},
+              "repair_attempts_total": 1}
+        self.assertEqual(rb.commit_repair(st, "dsp-old")["action"], "noop")
+        self.assertEqual(
+            rb.void_repair(st, "dsp-old", rb.VOID_DROPPED_BY_RECOVERY)["action"],
+            "noop", "旧单按旧口径已消费：兼容 shim 不退款")
+        self.assertEqual(rb._status_counts(st["repair_attempt_log"]),
+                         {"reserved": 0, "committed": 1, "voided": 0})
+
+    def test_status_counts_mixed_states_are_distinct(self):
+        """_status_counts 必须把 reserved/committed/voided 三态分开计数。
+
+        2026-11-22 审计（第 4 组 M11）：把 voided 记成 committed 的变异整条
+        存活 —— 当时唯一断言 attempt_states 的用例构造的是 voided:0。
+        这里故意造三态混合，任两态被合并立刻红。
+        """
+        entries = [rb.attempt_log_entry("sec1", i + 1, i + 1, "dsp-%d" % i,
+                                       "fp", "dg", "reason %d" % i)
+                   for i in range(4)]
+        st = {"repair_attempt_log": [dict(e) for e in entries],
+              "repair_attempts_by_scope": {"sec1": 4},
+              "repair_attempts_total": 4}
+        st.update(rb.commit_repair(st, "dsp-0")["patch"])
+        st.update(rb.void_repair(st, "dsp-1", rb.VOID_MISROUTED)["patch"])
+        st.update(rb.void_repair(st, "dsp-2", rb.VOID_DROPPED_BY_RECOVERY)["patch"])
+        want = {"reserved": 1, "committed": 1, "voided": 2}
+        self.assertEqual(rb._status_counts(st["repair_attempt_log"], "sec1"), want)
+        self.assertEqual(rb._status_counts(st["repair_attempt_log"]), want)
+        # 未声明的 scope 不得被算进本 scope
+        self.assertEqual(rb._status_counts(st["repair_attempt_log"], "sec9"),
+                         {"reserved": 0, "committed": 0, "voided": 0})
+
+    def test_void_reason_is_a_closed_set(self):
+        st = {"repair_attempt_log": [
+            rb.attempt_log_entry("sec1", 1, 1, "dsp-a", "fp", "dg", "r")]}
+        with self.assertRaises(ValueError):
+            rb.void_repair(st, "dsp-a", "banana")
+
+    def test_non_content_reservation_void_keeps_cause_audit(self):
+        """非 content 预留作废：只改 log 状态，计数本来就没动、by_cause 审计不动。"""
+        e = rb.attempt_log_entry("sec1", 1, 1, "dsp-c", "fp", "dg", "r",
+                                 cause="contract")
+        st = {"repair_attempt_log": [e], "repair_attempts_by_scope": {},
+              "repair_attempts_total": 0, "repair_attempts_by_cause": {"contract": 1}}
+        v = rb.void_repair(st, "dsp-c", rb.VOID_DROPPED_BY_RECOVERY)
+        self.assertEqual(v["action"], "voided")
+        self.assertIn("repair_attempt_log", v["patch"])
+        self.assertNotIn("repair_attempts_by_scope", v["patch"])
+        self.assertNotIn("repair_attempts_total", v["patch"])
+        st.update(v["patch"])
+        self.assertEqual(st["repair_attempts_by_cause"], {"contract": 1},
+                         "作废不回退原因审计计数")
+        self.assertTrue(st["repair_attempt_log"][0]["voided"])
+
+    def test_recovery_abandon_and_retry_gate_refund_dropped_reservation(self):
+        """恢复动作丢弃挂起单 → 该单预留按 dropped_by_recovery 作废退款。"""
+        dispatch_id = "dsp-repair-sec1-9999999999"
+        entry = rb.attempt_log_entry("sec1", 1, 1, dispatch_id, "fp", "dg",
+                                     "被恢复动作丢弃")
+        halt_state = {"stage": "HALTED", "pending_dispatch": {
+                          "dispatch_id": dispatch_id, "stage": "REPAIR",
+                          "artifacts": ["sec1.tex"]},
+                      "repair_attempt_log": [entry],
+                      "repair_attempts_by_scope": {"sec1": 1},
+                      "repair_attempts_total": 1}
+        as_node, patch = rec._patch_for(
+            "abandon_dispatch", self_dir=self.d, target=None,
+            dispatch_id=dispatch_id, budgets={}, reason="", halt_state=halt_state)
+        self.assertEqual(as_node, "repair_section")
+        self.assertIsNone(patch["pending_dispatch"])
+        self.assertEqual(patch["repair_attempts_by_scope"], {}, "丢单即退款")
+        self.assertEqual(patch["repair_attempts_total"], 0)
+        self.assertEqual(patch["repair_attempt_log"][0]["void_reason"],
+                         rb.VOID_DROPPED_BY_RECOVERY)
+
+        as_node2, patch2 = rec._patch_for(
+            "retry_gate", self_dir=self.d, target=None, dispatch_id=None,
+            budgets={}, reason="", halt_state=halt_state)
+        self.assertEqual(as_node2, "repair_await")
+        self.assertEqual(patch2["repair_attempts_total"], 0)
+        self.assertEqual(patch2["repair_attempt_log"][0]["void_reason"],
+                         rb.VOID_DROPPED_BY_RECOVERY)
+
+        # 退款后的额度可被重新消费：丢单后再安排同 scope 返修照常 SCHEDULE
+        refunded_state = dict(halt_state)
+        refunded_state.update(patch)
+        plan = rb.plan_repair(refunded_state, "sec1", "新问题", "dg-new",
+                              artifact="sec1.tex")
+        self.assertEqual(plan["action"], "SCHEDULE")
+
+        # 非返修挂起单（无预留条目）→ 退款接线是纯 noop，patch 不带预算键
+        plain = {"stage": "HALTED", "pending_dispatch": {
+            "dispatch_id": "dsp-t1-x", "stage": "T1_SOURCE_AUDIT",
+            "artifacts": ["source-map.md"]}}
+        as_node3, patch3 = rec._patch_for(
+            "retry_gate", self_dir=self.d, target=None, dispatch_id=None,
+            budgets={}, reason="", halt_state=plain)
+        self.assertEqual(as_node3, "repair_await")
+        self.assertNotIn("repair_attempt_log", patch3)
+        self.assertNotIn("repair_attempts_by_scope", patch3)
 
 
 if __name__ == "__main__":

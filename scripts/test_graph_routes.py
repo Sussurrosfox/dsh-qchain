@@ -10,6 +10,10 @@ ROUTE-02  每个条件边路由函数的全部返回值都在对应 path_map 内
 只使用 fake 节点 / 真实节点 + 假 ScriptRunner、MemorySaver；不启动真实流水线、
 不派发真实 Agent、不读令牌。旧的纯边函数测试（test_t4_review_batch.py
 test_t12_route_after_plan_zero_dispatch）保持不变。
+
+Wave-3 Lead 布线追加（2026-11-19）：
+ROUTE-WP7 / ROUTE-WP11 两类：装配→引擎登记对话 hook→shuffle、验收通过→真人
+冒烟复核断点→交付的新拓扑契约，以及新 stage 字面量/state 键声明完备性。
 """
 
 import ast
@@ -146,7 +150,12 @@ class _Counter:
 
 
 class ROUTE01_ZeroDispatchReuseOnRealGraph(unittest.TestCase):
-    """ROUTE-01：零请求复用路径走真实编译图，直达 join。"""
+    """ROUTE-01：零请求复用路径走真实编译图，直达 join。
+
+    Wave-3 布线注（2026-11-19）：legacy 图验收 PROCEED 现在先经真人复核断点
+    （t4_human_review）再到交付——本类三处夹具同步补假断点节点（真实断点
+    行为由 ROUTE_WP11_HumanReviewBreakpointIntegration 专测）。
+    """
 
     def _run(self, graph, state, thread="zero-dispatch"):
         cfg = {"configurable": {"thread_id": thread}}
@@ -164,6 +173,8 @@ class ROUTE01_ZeroDispatchReuseOnRealGraph(unittest.TestCase):
                 "stage": "T4_ACCEPTANCE_PENDING", "routing_action": "PROCEED"}),
             node_t4_verify_acceptance=cnt.node("t4_verify_acceptance", {
                 "stage": "T4_ACCEPTED", "routing_action": "PROCEED"}),
+            node_t4_human_review=cnt.node("t4_human_review", {
+                "stage": "T4_HUMAN_REVIEWED", "routing_action": "PROCEED"}),
             node_t4_promote_and_deliver=cnt.node("t4_promote_and_deliver", {
                 "stage": "DELIVERED"}),
         )
@@ -172,7 +183,7 @@ class ROUTE01_ZeroDispatchReuseOnRealGraph(unittest.TestCase):
         self.assertEqual(
             cnt.calls,
             ["t4_plan_review", "t4_join_review", "t4_verify_acceptance",
-             "t4_promote_and_deliver"])
+             "t4_human_review", "t4_promote_and_deliver"])
         self.assertNotIn("t4_dispatch_review", cnt.calls)  # 额外派发次数 = 0
         self.assertEqual(result["stage"], "DELIVERED")
 
@@ -220,6 +231,10 @@ class ROUTE01_ZeroDispatchReuseOnRealGraph(unittest.TestCase):
                     node_t4_join_review=real_join,
                     node_t4_verify_acceptance=cnt.node(
                         "t4_verify_acceptance", {"stage": "T4_ACCEPTED"}),
+                    node_t4_human_review=cnt.node(
+                        "t4_human_review", {
+                            "stage": "T4_HUMAN_REVIEWED",
+                            "routing_action": "PROCEED"}),
                     node_t4_promote_and_deliver=cnt.node(
                         "t4_promote_and_deliver", {"stage": "DELIVERED"}),
                 )
@@ -246,6 +261,8 @@ class ROUTE01_ZeroDispatchReuseOnRealGraph(unittest.TestCase):
                 "stage": "T4_ACCEPTANCE_PENDING"}),
             node_t4_verify_acceptance=cnt.node("t4_verify_acceptance", {
                 "stage": "T4_ACCEPTED", "routing_action": "PROCEED"}),
+            node_t4_human_review=cnt.node("t4_human_review", {
+                "stage": "T4_HUMAN_REVIEWED", "routing_action": "PROCEED"}),
             node_t4_promote_and_deliver=cnt.node("t4_promote_and_deliver", {
                 "stage": "DELIVERED"}),
         )
@@ -254,7 +271,218 @@ class ROUTE01_ZeroDispatchReuseOnRealGraph(unittest.TestCase):
         self.assertEqual(
             cnt.calls,
             ["t4_plan_review", "t4_dispatch_review", "t4_join_review",
-             "t4_verify_acceptance", "t4_promote_and_deliver"])
+             "t4_verify_acceptance", "t4_human_review",
+             "t4_promote_and_deliver"])
+
+
+# ---------------------------------------------------------------------------
+# Wave-3 Lead 布线契约（WP-7 / WP-11，2026-11-19）
+# ---------------------------------------------------------------------------
+
+def _succ(compiled):
+    b = compiled.builder
+    succ = {}
+    for a, c in b.edges:
+        succ.setdefault(a, set()).add(c)
+    for src, branches in b.branches.items():
+        for _name, spec in branches.items():
+            succ.setdefault(src, set()).update(spec.ends.values())
+    return succ
+
+
+def _branch_ends(compiled, src):
+    (spec,) = [s for _n, s in compiled.builder.branches[src].items()]
+    return spec.ends
+
+
+class ROUTE_WP7_AssembleToRegisterHooks(unittest.TestCase):
+    """两图 t2_assemble_main 的 PROCEED 出边都先进 t2_register_hooks。"""
+
+    def setUp(self):
+        self.legacy = wf_graph.create_legacy_graph()
+        self.fast = wf_graph.create_fast_graph()
+
+    def test_legacy_assemble_proceeds_to_register_hooks(self):
+        ends = _branch_ends(self.legacy, "t2_assemble_main")
+        self.assertEqual(
+            ends.get("t2_shuffle_options"), "t2_register_hooks",
+            "legacy：装配 PROCEED 字面量必须重映射到 hook 登记节点")
+
+    def test_legacy_register_hooks_wired(self):
+        s = _succ(self.legacy)
+        self.assertIn("t2_register_hooks", s["t2_assemble_main"])
+        self.assertIn("t2_shuffle_options", s["t2_register_hooks"])
+        self.assertIn("__end__", s["t2_register_hooks"],
+                      "登记节点 HALTED → END（route_after_assemble 复用）")
+
+    def test_fast_assemble_proceeds_to_register_hooks(self):
+        ends = _branch_ends(self.fast, "t2_assemble_main")
+        self.assertEqual(ends.get("t2_shuffle_options"), "t2_register_hooks",
+                         "fast：装配 PROCEED 字面量必须重映射到 hook 登记节点")
+
+    def test_fast_register_hooks_wired(self):
+        s = _succ(self.fast)
+        self.assertIn("t2_register_hooks", s["t2_assemble_main"])
+        self.assertIn("t2_shuffle_options", s["t2_register_hooks"])
+        self.assertIn("__end__", s["t2_register_hooks"])
+
+
+class ROUTE_WP11_AcceptanceToHumanReview(unittest.TestCase):
+    """两图验收 PROCEED 都先经真人复核断点再到交付。"""
+
+    def setUp(self):
+        self.legacy = wf_graph.create_legacy_graph()
+        self.fast = wf_graph.create_fast_graph()
+
+    def test_legacy_acceptance_proceed_maps_to_human_review(self):
+        ends = _branch_ends(self.legacy, "t4_verify_acceptance")
+        self.assertEqual(
+            ends.get("t4_promote_and_deliver"), "t4_human_review",
+            "legacy：router 字面量不动，目标重映射到真人复核断点")
+
+    def test_legacy_human_review_selfloop_and_deliver(self):
+        ends = _branch_ends(self.legacy, "t4_human_review")
+        self.assertEqual(ends.get("t4_promote_and_deliver"), "t4_promote_and_deliver")
+        self.assertEqual(ends.get("t4_human_review"), "t4_human_review",
+                         "缺真人记录 → 自环重挂（Phase-0 同款断点）")
+        self.assertIn("__end__", ends.values())
+
+    def test_fast_acceptance_proceed_maps_to_human_review(self):
+        ends = _branch_ends(self.fast, "t4_verify_acceptance")
+        self.assertEqual(ends.get("t4_promote_and_deliver"), "t4_human_review")
+
+    def test_fast_human_review_selfloop_and_deliver(self):
+        ends = _branch_ends(self.fast, "t4_human_review")
+        self.assertEqual(ends.get("t4_promote_and_deliver"), "t4_promote_and_deliver")
+        self.assertEqual(ends.get("t4_human_review"), "t4_human_review")
+        self.assertIn("__end__", ends.values())
+
+    def test_router_function_semantics(self):
+        from workflow import edges as wf_edges
+        route = wf_edges.route_after_human_review
+        self.assertEqual(route({"stage": "HALTED"}), END)
+        self.assertEqual(route({"stage": "T4_HUMAN_REVIEW_PENDING"}),
+                         "t4_human_review")
+        self.assertEqual(route({"stage": "T4_HUMAN_REVIEWED"}),
+                         "t4_promote_and_deliver")
+
+
+class ROUTE_WP11_StateDeclarations(unittest.TestCase):
+    """新 stage 字面量与 state 键必须已声明（未声明键会被 update_state 静默丢弃）。"""
+
+    def test_stage_literals_registered(self):
+        import typing
+        from workflow import state as wf_state
+        hints = typing.get_type_hints(wf_state.ShrinkCoursewareState)
+        stage = hints["stage"]
+        args = getattr(stage, "__args__", ())
+        self.assertIn("T4_HUMAN_REVIEW_PENDING", args)
+        self.assertIn("T4_HUMAN_REVIEWED", args)
+
+    def test_new_state_keys_declared(self):
+        import typing
+        from workflow import state as wf_state
+        hints = typing.get_type_hints(wf_state.ShrinkCoursewareState)
+        for key in ("smoke_human_review_passed", "smoke_human_review_skipped",
+                    "human_review", "human_review_path", "human_review_halt",
+                    "dialogue_hooks", "reviewer_vision_capable"):
+            self.assertIn(key, hints, "state 键未声明：%s" % key)
+
+
+class ROUTE_WP11_HumanReviewBreakpointIntegration(unittest.TestCase):
+    """真节点断点行为钉在图上：无记录 → interrupt 挂起；有记录 → 放行。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = self.tmp.name
+        import json
+        self.json = json
+
+    def _write_smoke_assets(self, with_review):
+        smoke = os.path.join(self.d, ".pd", "review", "smoke")
+        os.makedirs(smoke, exist_ok=True)
+        self.json.dump(
+            {"status": "pass",
+             "items": [{"png": "student-p1.png"},
+                       {"png": "teacher-p1.png"},
+                       {"png": "teacher-opts-p2.png"}]},
+            open(os.path.join(smoke, "smoke-manifest.json"), "w",
+                 encoding="utf-8"))
+        # 清单条目必须在盘（nodes 侧 2026-11-22 起校验存在性）：夹具补齐占位 PNG。
+        for name in ("student-p1.png", "teacher-p1.png", "teacher-opts-p2.png"):
+            with open(os.path.join(smoke, name), "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n")
+        if with_review:
+            self.json.dump(
+                {"schema": "qchain-smoke-human-review/1",
+                 "reviewer": "老师", "reviewed_at": "2026-11-19T20:00:00+0800",
+                 "smoke_status": "pass",
+                 "images": [{"file": "student-p1.png", "judgment": "pass",
+                             "evidence": "四类检查逐张过目无异常"},
+                            {"file": "teacher-p1.png", "judgment": "pass",
+                             "evidence": "四类检查逐张过目无异常"},
+                            {"file": "teacher-opts-p2.png", "judgment": "pass",
+                             "evidence": "选项组完整无缺字"}]},
+                open(os.path.join(smoke, "human-review.json"), "w",
+                     encoding="utf-8"))
+
+    def _run_node(self):
+        # 缺记录路径会 interrupt（LangGraph 需 runnable 上下文）——单测用
+        # 同款假 interrupt（与 test_human_review_nodes.py HR-02 范式一致）。
+        from workflow.nodes import human_review_nodes as hrn
+        interrupted = []
+        orig = hrn.interrupt
+        hrn.interrupt = lambda payload: interrupted.append(payload)
+        try:
+            state = {"self_dir": self.d, "output_format": "both",
+                     "history": [], "stage": "T4_ACCEPTED",
+                     "smoke_human_review_passed": False,
+                     "smoke_human_review_skipped": False}
+            result = hrn.node_t4_human_review(state)
+        finally:
+            hrn.interrupt = orig
+        result["_interrupted"] = interrupted
+        return result
+
+    def test_missing_review_pends_with_halt_payload(self):
+        self._write_smoke_assets(with_review=False)
+        result = self._run_node()
+        self.assertTrue(result["_interrupted"],
+                        "缺真人记录必须先 interrupt 挂起（断点语义）")
+        self.assertEqual(result.get("stage"), "T4_HUMAN_REVIEW_PENDING")
+        self.assertEqual(result.get("routing_action"), "PROCEED")
+        self.assertIn("human_review_halt", result)
+        self.assertTrue(result.get("error_message"))
+
+    def test_valid_review_passes(self):
+        self._write_smoke_assets(with_review=True)
+        result = self._run_node()
+        self.assertEqual(result.get("stage"), "T4_HUMAN_REVIEWED")
+        self.assertTrue(result.get("smoke_human_review_passed"))
+        self.assertEqual(result.get("routing_action"), "PROCEED")
+
+    def test_html_only_skips_breakpoint(self):
+        from workflow.nodes import human_review_nodes as hrn
+        self._write_smoke_assets(with_review=False)
+        state = {"self_dir": self.d, "output_format": "html",
+                 "history": [], "stage": "T4_ACCEPTED",
+                 "smoke_human_review_passed": False,
+                 "smoke_human_review_skipped": False}
+        result = hrn.node_t4_human_review(state)
+        self.assertEqual(result.get("stage"), "T4_HUMAN_REVIEWED")
+        self.assertTrue(result.get("smoke_human_review_skipped"))
+
+    def test_passed_flag_is_idempotent_shortcut(self):
+        from workflow.nodes import human_review_nodes as hrn
+        self._write_smoke_assets(with_review=False)
+        state = {"self_dir": self.d, "output_format": "both",
+                 "history": [], "stage": "T4_ACCEPTED",
+                 "smoke_human_review_passed": True,
+                 "smoke_human_review_skipped": False}
+        result = hrn.node_t4_human_review(state)
+        self.assertEqual(result.get("stage"), "T4_HUMAN_REVIEWED")
+        self.assertTrue(result.get("smoke_human_review_passed"))
 
 
 if __name__ == "__main__":

@@ -427,6 +427,28 @@ test('PROMPT-03f 回退到硬顶仍装不下 → MAP_TOO_LARGE 带可定位 deta
   } finally { rmrf(root); }
 });
 
+// ---------------------------------------------------------------- PROMPT-03g 预算倒挂告警
+test('PROMPT-03g maxMapChars ≤ 分层上限时告警一次（回退空间为零，不静默失效）', () => {
+  RT._resetBudgetInversionWarning();
+  try {
+    const seen = [];
+    assert.equal(RT.warnIfBudgetInverted(8000, (m) => seen.push(m)), true,
+      '预算倒挂必须告警');
+    assert.equal(seen.length, 1);
+    assert.match(seen[0], /maxMapChars=8000/);
+    assert.match(seen[0], /回退到硬顶的空间为零/);
+    assert.equal(RT.warnIfBudgetInverted(8000, (m) => seen.push(m)), false,
+      '同一进程只告警一次，不刷屏');
+    assert.equal(seen.length, 1);
+  } finally { RT._resetBudgetInversionWarning(); }
+  const quiet = [];
+  assert.equal(RT.warnIfBudgetInverted(40000, (m) => quiet.push(m)), false,
+    '默认硬顶高于分层上限，不该告警');
+  assert.equal(RT.warnIfBudgetInverted(12000, (m) => quiet.push(m)), true,
+    '恰好相等也回退不了（min 后条件恒真），仍要告警');
+  RT._resetBudgetInversionWarning();
+});
+
 // ---------------------------------------------------------------- PROMPT-04 批次产物
 test('PROMPT-04 两节批次：任务书与输出协议列出两个产物；越界路径与 scope 不一致被拒绝', () => {
   const { selfDir } = mkProject('batch');

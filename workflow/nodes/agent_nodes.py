@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Optional
 from langgraph.types import interrupt
 
 from ..state import ShrinkCoursewareState
+from .. import issues as issues_mod
+from .. import repair_budget
 from ..adapters.llm_worker import LLMWorkerAdapter
 from ..adapters.worker_registry import worker_registry
 from . import agent_evidence
@@ -284,6 +286,216 @@ def _dispatch_failure(
     }
 
 
+# ---------------------------------------------------------------------------
+# WP-13（no-change 自纠路由，fix-plan-20261119）：no-change 先判「误路由」
+# 再判「真没修好」。判定依据全部来自派发单 context.report_issues
+# （repair_nodes.node_repair_section 随单携带的失败门禁 issue 摘要），
+# 不发明新状态通道。
+# ---------------------------------------------------------------------------
+
+def _dispatch_target_sec(request: Dict[str, Any]) -> Optional[str]:
+    """解析派发单的目标节 id（context.target_section > scope > artifacts）。"""
+    ctx = request.get("context") if isinstance(request.get("context"), dict) else {}
+    for cand in (ctx.get("target_section"), request.get("scope")):
+        sec = issues_mod.locate_section({"scope": str(cand or "")})
+        if sec:
+            return sec
+    for rel in request.get("artifacts") or []:
+        sec = issues_mod.locate_section({"artifact": str(rel)})
+        if sec:
+            return sec
+    return None
+
+
+def _attempt_cause(state: ShrinkCoursewareState, dispatch_id: str) -> str:
+    """复用原派发单在返修台账登记的失败原因（保持预算口径与原单一致）。"""
+    for entry in reversed(list(state.get("repair_attempt_log") or [])):
+        if isinstance(entry, dict) and str(entry.get("dispatch_id") or "") == str(dispatch_id):
+            cause = str(entry.get("cause") or "")
+            if cause in repair_budget.CAUSES:
+                return cause
+    return "content"
+
+
+def _no_change_misroute(state: ShrinkCoursewareState, request: Dict[str, Any],
+                        results: Dict[str, Any], history: List[str], *,
+                        root: str, dispatch_id: str, unchanged: List[str],
+                        success_stage: str) -> Optional[Dict[str, Any]]:
+    """no-change 分歧器：目标未被门禁报告引用 → 误路由；否则维持原 HALT。
+
+      * report_issues 缺失 / 定位不出任何目标 / 目标被报告引用 → None
+        （调用方维持既有 no-change HALT，语义与旧版完全一致）；
+      * 目标未被引用、本链未自纠过、报告里有下一个可定位目标 → 单次自动
+        改派：build_request + plan_repair 内联构建纠正后的返修单，完全
+        镜像 node_repair_section 的返回 patch 形状（stage REPAIR_LOOP +
+        pending_dispatch=req + repair_target=新目标），新单 context 继承
+        report_issues 并携带 misrouted / auto_corrected_from；
+      * 已自纠过一次或无备选目标 → [MISROUTE] HALT：附可定位目标清单与
+        预算说明（原误派预留已在自纠成功时按 misrouted 作废退款；本次
+        派发的预留仍计入限额，需释放走 recover abandon_dispatch）。
+
+    预算口径（WP-9 事务化）：plan_repair 预留即计数（committed + active
+    reserved 计入限额口径）；自纠改派成功时对被纠错的旧误派单调
+    ``void_repair(misrouted)`` 作废退款，纠偏单自身走正常预留；纠偏不成
+    时——改派前熔断：旧误派单此刻仍是 reserved（commit 在 repair_await
+    成功路径才发生）→ 同分支按 misrouted 作废退款腾出限额，recover
+    retry_gate 重跑门禁后重规划即用腾出的额度；本链已自纠过 / 无备选：
+    旧误派预留如实保留（真实派发消费），可走 recover abandon_dispatch
+    （dropped_by_recovery）释放。
+    """
+    ctx = request.get("context") if isinstance(request.get("context"), dict) else {}
+    report_issues = [i for i in (ctx.get("report_issues") or []) if isinstance(i, dict)]
+    if not report_issues:
+        return None
+    target = _dispatch_target_sec(request)
+    if not target:
+        return None
+    referenced: List[str] = []
+    for issue in report_issues:
+        sec = issues_mod.locate_section(issue)
+        if sec and sec not in referenced:
+            referenced.append(sec)
+    if not referenced or target in referenced:
+        # 报告确实指向该目标（或定位不出证据）→ 真没修好，维持原 HALT。
+        return None
+
+    misrouted = [str(t) for t in (ctx.get("misrouted") or []) if str(t)]
+    if target not in misrouted:
+        misrouted.append(target)
+    candidates = [sec for sec in referenced if sec not in set(misrouted)]
+    prior_corrected = str(ctx.get("auto_corrected_from") or "")
+    if prior_corrected or not candidates:
+        results[dispatch_id]["misrouted_targets"] = misrouted
+        if prior_corrected:
+            detail = (
+                f"[MISROUTE] 派发 {dispatch_id} 的产物未发生变化: "
+                f"{', '.join(unchanged)}——目标 {target} 未被失败门禁报告引用，"
+                f"且该返修链已自动自纠过一次"
+                f"（auto_corrected_from={prior_corrected}），按设计不再二次自动改派。"
+                f"报告可定位目标: {', '.join(referenced)}。"
+                f"可据此 recover reroute；原误派单 {prior_corrected} 的返修预留"
+                f"已在自纠改派时作废退款（void misrouted），本次 {target} 的"
+                f"预留仍计入返修预算限额（真实派发消费，需释放可 recover "
+                f"abandon_dispatch 作废退款）。")
+        else:
+            detail = (
+                f"[MISROUTE] 派发 {dispatch_id} 的产物未发生变化: "
+                f"{', '.join(unchanged)}——目标 {target} 未被失败门禁报告引用，"
+                f"报告可定位目标（{', '.join(referenced)}）均已被排除或派发过，"
+                f"无下一个可改派目标。该误派单的返修预留仍计入预算限额"
+                f"（自纠未成不退款），可 recover abandon_dispatch 丢弃挂起单"
+                f"（按 dropped_by_recovery 作废退款）或 recover reroute。")
+        history.append("Repair: [WP-13] 误路由无法自动改派，熔断停止")
+        return _dispatch_failure(state, results, history, success_stage, detail)
+
+    # —— 单次自动自纠：内联构建纠正后的返修单（镜像 node_repair_section）。
+    # 注意：这里只构建派发单随 patch 落 state，不写 .pd/agent-requests/ 文件
+    # ——当前图拓扑下 repair_await 无自环，纠正单可能不被本节点消费
+    # （由后续 repair_section 重建正式单）；先写盘会留下无证据台账的孤儿
+    # 派发单文件，触发 check_agent_audit 的 EVIDENCE_MISSING。
+    new_target = candidates[0]
+    reason = str(ctx.get("repair_reason") or state.get("repair_reason")
+                 or "需要修复门禁未通过项")
+    if any(new_target.endswith(ext) for ext in (".md", ".tex", ".json", ".yaml")):
+        new_artifact = new_target
+    else:
+        new_artifact = f"{new_target}.tex"
+    input_digest = snapshot(root, [new_artifact]).get(new_artifact)
+    cause = _attempt_cause(state, dispatch_id)
+    repair_cfg = repair_budget.load_repair_overrides(root)
+    plan = repair_budget.plan_repair(
+        state, new_target, reason, input_digest,
+        issues=report_issues, artifact=new_artifact, config=repair_cfg, cause=cause)
+    if plan["action"] == "HALT":
+        # 改派目标在预算/无进展处熔断：如实 [MISROUTE] HALT 并保留熔断
+        # 载荷（WP-9 收尾·B 低危遗留：本张误派单此刻仍是 reserved——
+        # commit 在 repair_await 成功路径才发生——确属误派即按 misrouted
+        # 作废退款腾出限额；纠偏单因熔断未排上，recover retry_gate 重跑
+        # 门禁后 repair_section 重规划即用腾出的额度；或 relax_budget /
+        # abandon_dispatch）。
+        results[dispatch_id]["misrouted_targets"] = misrouted
+        from . import repair_nodes as _repair_nodes  # 延迟导入：调用点两模块均已加载
+        _void_old = repair_budget.void_repair(
+            state, dispatch_id, repair_budget.VOID_MISROUTED)
+        _voided_old = _void_old["action"] == "voided"
+        if _voided_old:
+            history.append(
+                f"Repair: [WP-9] 误派单 {dispatch_id} 的返修预留已作废退款"
+                f"（void misrouted，scope {_void_old['scope']}）")
+        halt_patch = _repair_nodes._halt_repair(state, history, plan, reason)
+        if _voided_old:
+            # 成功路径的 void_repair 幂等兜底保留（旧单已 void → noop）。
+            halt_patch.update(_void_old["patch"])
+        halt_patch["dispatch_results"] = results
+        halt_patch["error_message"] = (
+            f"[MISROUTE] {halt_patch['error_message']}"
+            f"——目标 {target} 未被门禁报告引用，自动改派 {new_target} 前熔断；"
+            f"该误派单的返修预留已按 misrouted 作废退款"
+            f"（{'腾出限额' if _voided_old else '无可退预留'}），"
+            f"recover retry_gate 重跑门禁后重规划即用腾出的额度；"
+            f"仍不足可 recover relax_budget 或 abandon_dispatch 处理。")
+        return halt_patch
+    req = build_request(
+        state,
+        stage="REPAIR",
+        role=f"{new_target} 返修专员",
+        prompt_file="subagent_prompt.md",
+        artifacts=[new_artifact],
+        instruction=f"【定点返修】原因: {reason}。请修改 {new_artifact} 并修复违规项。",
+        command=f"python scripts/pdstate.py self/ submit {new_target}",
+        context={
+            "repair_reason": reason,
+            "target_section": new_target,
+            "report_issues": report_issues,
+            "misrouted": misrouted,
+            "auto_corrected_from": dispatch_id,
+        },
+        scope=new_target,
+    )
+    charged = cause in repair_budget.CHARGED_CAUSES
+    history.append(
+        f"Repair: [WP-13] no-change 误路由自纠——{target} 未被失败门禁报告引用"
+        f"（报告指向 {new_target}），改派 {new_target} 返修任务 "
+        f"(第 {plan['attempt_no']} 次/本 scope，"
+        f"全局第 {plan['patch']['repair_attempts_total']} 次，原因 {cause}"
+        f"{'' if charged else '（不占内容额度）'}，"
+        f"原派发单 {dispatch_id}，纠正单 {req['dispatch_id']})")
+    budget_patch = plan["patch"]
+    budget_patch["repair_attempt_log"] = list(budget_patch["repair_attempt_log"]) + [
+        repair_budget.attempt_log_entry(
+            new_target, plan["attempt_no"], budget_patch["repair_attempts_total"],
+            req["dispatch_id"], plan["fingerprint"], input_digest, reason,
+            cause=cause)
+    ]
+    # WP-9（误路由退款，fix-plan-20261119）：纠偏单已成功安排 → 被纠错的
+    # 旧派发单确属误派，其返修预留按 misrouted 作废退款——释放限额占用，
+    # log 条目保留审计轨迹不物理删除。合并视角 {**state, **budget_patch}：
+    # 旧单的预留条目在 state 的 log 里（真实流程由 repair_section 落账）；
+    # 旧 checkpoint 无该条目（或已 committed/voided）时这里是纯 noop
+    # （幂等、绝不重复退款）。
+    _void_old = repair_budget.void_repair(
+        {**state, **budget_patch}, dispatch_id, repair_budget.VOID_MISROUTED)
+    if _void_old["action"] == "voided":
+        budget_patch.update(_void_old["patch"])
+        history.append(
+            f"Repair: [WP-9] 误派单 {dispatch_id} 的返修预留已作废退款"
+            f"（void misrouted，scope {_void_old['scope']}）")
+    results[dispatch_id]["misroute_corrected_to"] = req["dispatch_id"]
+    results[dispatch_id]["misrouted_targets"] = misrouted
+    return {
+        **budget_patch,
+        "repair_halt": None,
+        "pending_dispatch": req,
+        "retry_count": state.get("retry_count", 0) + 1,
+        "active_section": new_target,
+        "repair_target": new_target,
+        "routing_action": "REPAIR_SECTION",
+        "stage": "REPAIR_LOOP",
+        "dispatch_results": results,
+        "history": history,
+    }
+
+
 def run_dispatch(
     state: ShrinkCoursewareState,
     request: Dict[str, Any],
@@ -387,6 +599,15 @@ def run_dispatch(
                 "status": "no_change", "unchanged": unchanged, "dispatched_via": dispatched_via
             }
             history.append(f"Agent[{request['stage']}]: {detail}")
+            # WP-13：no-change 先判误路由再判死。目标未被失败门禁报告引用且
+            # 本链未自纠过 → 单次自动改派正确目标；再次 no-change 或无备选 →
+            # [MISROUTE] HALT；无报告 / 目标被引用 → 维持原 HALT 语义不变。
+            misroute = _no_change_misroute(
+                state, request, results, history,
+                root=root, dispatch_id=dispatch_id, unchanged=unchanged,
+                success_stage=success_stage)
+            if misroute is not None:
+                return misroute
             return _dispatch_failure(state, results, history, success_stage, detail)
         worker = str((evidence or {}).get("worker") or "").strip() or "unknown"
         history.append(

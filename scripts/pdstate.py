@@ -43,6 +43,19 @@ F06 attempt 机制：派发前先 `start` 创建 attempt，候选写在独占目
                             > profile 默认）、ops-override 文件在场性与其
                             per/total 值。纯查询：不写任何文件、不要求
                             stage==HALTED（--show 缺省默认开，仅为可读性保留）
+  explain [--thread-id ID] [--db F] [--json]
+                            只读解释运行现场（生产 dump_halt.py 的泛化）：
+                            stage/routing_action/error_message、repair_halt
+                            熔断现场（scope、预算 charged vs 限额、
+                            limits_source、halt_reason/unresolved_reason）、
+                            挂起派发单 id（dict/str 归一与 recovery 同款）、
+                            acceptance_rounds、在场门禁报告状态与首条错误
+                            （t3 优先）、ops-override 在场性、最近恢复台账、
+                            验收占位废件连败。合并口径同 contract：按写入
+                            顺序 later-wins、忽略 branch:to:*；不要求
+                            stage==HALTED、不读 run.json、默认零写入，
+                            --json 才把同一份摘要落到 .pd/state-explain.json
+                            （观测快照，非状态写入）
 
 退出码: 0=成功, 1=契约冲突（stale/状态非法/候选或证据不符）, 2=缺少输入。
 """
@@ -808,6 +821,380 @@ def cmd_contract(pdir, args):
     return 0
 
 
+# ---------------------------------------------------------------------------
+# WP-12：explain — HALT/运行现场可观测（纯只读；--json 才落观测快照）
+# ---------------------------------------------------------------------------
+
+#: explain 关注的门禁通道（按 workflow/state.py 声明序：t3 优先，其余在场即报；
+#: 不在表内的 *_gate 通道也按字典序补报，不猜不漏）
+_EXPLAIN_GATES = (
+    "pedagogy_gate", "check_numbering_gate", "dialogue_gate", "scope_gate",
+    "fidelity_gate", "provenance_gate", "budget_gate", "build_gate",
+    "render_gate", "compare_gate",
+    "mapping_gate", "t2_gate", "shuffle_gate", "semantic_gate",
+    "acceptance_gate", "deliver_gate",
+)
+#: 验收占位废件连败熔断阈值（workflow.nodes.delivery_nodes.JUNK_RETRY_CAP
+#: 同值的本地镜像；不 import workflow，缺 langgraph 的环境也能解释现场）
+_JUNK_RETRY_CAP = 3
+
+
+class _LocateError(RuntimeError):
+    """检查点库定位失败（文案沿用 recovery.RecoveryError 同款）。"""
+
+
+def _locate_checkpoints(pdir, db_path=None):
+    """定位 (self_dir, db_path)：优先复用 recovery._locate（含候选顺序）。
+
+    explain 必须在「只装了脚本、没装 langgraph/workflow」的环境也能跑：
+    recovery 缺席时本地重走同一套 self 判定（.pd 在场者胜出，缺省取最后
+    一个候选）与同一候选顺序（self_dir → 项目根 → cwd 的
+    .langgraph/courseware_checkpoints.sqlite），文案同款，行为不二值。
+    """
+    if recovery is not None:
+        try:
+            return recovery._locate(pdir, db_path)
+        except recovery.RecoveryError as exc:
+            raise _LocateError(str(exc))
+    base = os.path.abspath(pdir)
+    candidates = [base]
+    if os.path.isdir(os.path.join(base, "self")):
+        candidates.append(os.path.join(base, "self"))
+    self_dir = next((d for d in candidates
+                     if os.path.isdir(os.path.join(d, ".pd"))),
+                    candidates[-1])
+    if db_path:
+        resolved = os.path.abspath(db_path)
+        if not os.path.isfile(resolved):
+            raise _LocateError("检查点数据库不存在: %s" % resolved)
+        return self_dir, resolved
+    looked = []
+    for cand in (os.path.join(self_dir, ".langgraph",
+                              "courseware_checkpoints.sqlite"),
+                 os.path.join(os.path.dirname(self_dir), ".langgraph",
+                              "courseware_checkpoints.sqlite"),
+                 os.path.join(os.getcwd(), ".langgraph",
+                              "courseware_checkpoints.sqlite")):
+        if cand not in looked:
+            looked.append(cand)
+        if os.path.isfile(cand):
+            return self_dir, cand
+    raise _LocateError("检查点数据库不存在；已查找：%s" % "、".join(looked))
+
+
+def _pending_dispatch_id(pending):
+    """挂起派发单 id 归一——workflow.recovery._pending_dispatch_id 同款。
+
+    dict 形态取 dispatch_id/id/path（首个非空），旧 str 路径形态取
+    basename。本地实现而非 import：该函数在 workflow.recovery 里，而
+    explain 不应因 langgraph 缺席而失效（规格允许本地等价实现）。
+    """
+    if isinstance(pending, dict):
+        return str(pending.get("dispatch_id") or pending.get("id")
+                   or pending.get("path") or "")
+    return os.path.basename(str(pending or ""))
+
+
+def _gate_view(report):
+    """GateReport 通道值 → 摘要（status/passed/首条 issue）；非 dict 降级提示。"""
+    if not isinstance(report, dict):
+        return {"gate_name": None, "status": None, "passed": None,
+                "exit_code": None, "report_path": None, "first_issue": None,
+                "note": "非 GateReport dict 形态（%s），不入摘要"
+                        % type(report).__name__}
+    first = None
+    issues = report.get("issues")
+    if isinstance(issues, list) and issues:
+        cand = issues[0]
+        first = cand if isinstance(cand, dict) else {"message": str(cand)}
+    return {"gate_name": report.get("gate_name"),
+            "status": report.get("status"),
+            "passed": report.get("passed"),
+            "exit_code": report.get("exit_code"),
+            "report_path": report.get("report_path"),
+            "first_issue": first}
+
+
+def _load_json_file(path):
+    """读 JSON 台账 → (data|None, 错误文案|None)；坏文件绝不炸整份报告。"""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh), None
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+
+
+def _json_safe(obj):
+    """递归转 JSON 可序列化形态（bytes→hex 标注、非 str 键名转 str）。
+
+    观测快照绝不因通道里混进 bytes/怪键而落不了盘。
+    """
+    if isinstance(obj, dict):
+        return {(k if isinstance(k, str) else str(k)): _json_safe(v)
+                for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, (bytes, bytearray)):
+        return {"__bytes_hex__": bytes(obj).hex()[:80]}
+    return obj
+
+
+def _explain_collect(self_dir, db_path, thread_id, state, n_rows, n_skip):
+    """合并态 + .pd 台账 → 观测摘要 dict（文本与 --json 同一份数据源）。"""
+    pd_dir = os.path.join(self_dir, ".pd")
+
+    repair_halt = state.get("repair_halt")
+    pending = state.get("pending_dispatch")
+    if isinstance(pending, dict):
+        pending_info = {"form": "dict", "id": _pending_dispatch_id(pending),
+                        "value": pending}
+    elif pending is None:
+        pending_info = {"form": "none", "id": "", "value": None}
+    else:
+        pending_info = {"form": "str", "id": _pending_dispatch_id(pending),
+                        "value": str(pending)}
+
+    gates = {}
+    ordered = _EXPLAIN_GATES + tuple(sorted(
+        ch for ch in state
+        if ch.endswith("_gate") and ch not in _EXPLAIN_GATES))
+    for ch in ordered:
+        if ch in state:
+            gates[ch] = _gate_view(state.get(ch))
+
+    ops_path = os.path.join(pd_dir, "repair-ops-override.json")
+    if os.path.isfile(ops_path):
+        ops, ops_err = _load_json_file(ops_path)
+        ops_info = {
+            "present": True, "path": ops_path,
+            "values": ops if isinstance(ops, dict) else None,
+            "parse_error": ops_err or (
+                None if isinstance(ops, dict)
+                else "JSON 顶层非 dict（%s）" % type(ops).__name__)}
+    else:
+        ops_info = {"present": False, "path": ops_path,
+                    "values": None, "parse_error": None}
+
+    rec_info = None
+    rec_dir = os.path.join(pd_dir, "recoveries")
+    if os.path.isdir(rec_dir):
+        names = sorted(n for n in os.listdir(rec_dir) if n.endswith(".json"))
+        if names:
+            # 台账按时间戳前缀命名：字典序最大即最新
+            rec, rec_err = _load_json_file(os.path.join(rec_dir, names[-1]))
+            rec_info = {
+                "file": names[-1], "record": rec,
+                "parse_error": rec_err or (
+                    None if isinstance(rec, dict)
+                    else "JSON 顶层非 dict（%s）" % type(rec).__name__)}
+
+    junk_info = None
+    junk_path = os.path.join(pd_dir, "acceptance-junk-retries.json")
+    if os.path.isfile(junk_path):
+        junk, junk_err = _load_json_file(junk_path)
+        junk_info = {
+            "streaks": junk if isinstance(junk, dict) else None,
+            "parse_error": junk_err or (
+                None if isinstance(junk, dict)
+                else "JSON 顶层非 dict（%s）" % type(junk).__name__)}
+
+    return {
+        "schema_version": 1,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "self_dir": self_dir,
+        "db_path": db_path,
+        "thread_id": thread_id,
+        "merge": {"rows": n_rows, "skipped": n_skip},
+        "stage": state.get("stage"),
+        "routing_action": state.get("routing_action"),
+        "error_message": state.get("error_message"),
+        "repair_halt": repair_halt,
+        "pending_dispatch": pending_info,
+        "acceptance_rounds": state.get("acceptance_rounds"),
+        "gates": gates,
+        "ops_override": ops_info,
+        "latest_recovery": rec_info,
+        "acceptance_junk_streaks": junk_info,
+    }
+
+
+def _explain_render(info):
+    """info → 人读文本（与 --json 快照同一份字段；①—⑦ 分节同 contract 风格）。"""
+    print("[pdstate] explain — 只读现场观测（不写状态、不要求 HALT）")
+    print("[pdstate] 工作区: %s" % info["self_dir"])
+    print("[pdstate] 检查点库: %s" % info["db_path"])
+    merge = info["merge"]
+    if merge["rows"]:
+        print("[pdstate] thread=%s：按写入顺序合并 %d 行通道写入"
+              "（later-wins；跳过 %d 行）"
+              % (info["thread_id"], merge["rows"], merge["skipped"]))
+    else:
+        print("[pdstate] [警告] thread=%s 无通道写入（合并状态为空；"
+              "thread_id 是否正确？）" % info["thread_id"])
+    print("[pdstate] stage=%s  routing_action=%s"
+          % (info["stage"], info["routing_action"]))
+    if info["error_message"]:
+        print("[pdstate] error_message: %s" % info["error_message"])
+
+    halt = info["repair_halt"]
+    print("① 熔断现场 repair_halt:")
+    if isinstance(halt, dict):
+        print("    halt_reason=%s（scope=%s, cause=%s）"
+              % (halt.get("halt_reason"), halt.get("scope"),
+                 halt.get("cause")))
+        per_limit = halt.get("per_scope_limit")
+        total_limit = halt.get("total_limit")
+        print("    预算: scope %s/%s, 全局 %s/%s（limits_source=%s, "
+              "profile=%s）"
+              % (halt.get("scope_attempts"),
+                 "无上限" if per_limit is None else per_limit,
+                 halt.get("total_attempts"),
+                 "无上限" if total_limit is None else total_limit,
+                 halt.get("limits_source"), halt.get("profile")))
+        if halt.get("unresolved_reason"):
+            print("    unresolved_reason: %s" % halt.get("unresolved_reason"))
+        if halt.get("fingerprint"):
+            print("    fingerprint: %s" % halt.get("fingerprint"))
+    elif halt is None:
+        print("    无（未熔断或该 thread 未写 repair_halt 通道）")
+    else:
+        print("    在场但非 dict 形态（%s），不入摘要" % type(halt).__name__)
+
+    pend = info["pending_dispatch"]
+    print("② 挂起派发单:")
+    if pend["form"] == "dict":
+        val = pend["value"]
+        extras = ["%s=%s" % (k, val.get(k))
+                  for k in ("stage", "role", "batch_id")
+                  if val.get(k) is not None]
+        ref = val.get("request_ref") or val.get("path") or ""
+        if ref:
+            extras.append("request_ref=%s" % ref)
+        print("    %s（dict 形态%s）"
+              % (pend["id"] or "（无 id 字段）",
+                 "，" + "，".join(extras) if extras else ""))
+    elif pend["form"] == "str":
+        print("    %s（旧 str 路径形态）" % pend["id"])
+    else:
+        print("    无（该 thread 无挂起派发单）")
+
+    print("③ acceptance_rounds: %s" % info["acceptance_rounds"])
+
+    gates = info["gates"]
+    print("④ 门禁报告（t3 优先，只报在场通道）:")
+    if not gates:
+        print("    无任何 *_gate 通道写入")
+    for ch, view in gates.items():
+        if view.get("note"):
+            print("    %s: %s" % (ch, view["note"]))
+            continue
+        first = view.get("first_issue")
+        if first:
+            print("    %s: %s（首条: %s %s）"
+                  % (ch, view.get("status"), first.get("severity") or "",
+                     first.get("message") or ""))
+        else:
+            print("    %s: %s" % (ch, view.get("status")))
+
+    ops = info["ops_override"]
+    print("⑤ ops-override 文件:")
+    if not ops["present"]:
+        print("    不在场（%s）" % ops["path"])
+    else:
+        vals = ops.get("values")
+        if vals is None:
+            print("    在场但 JSON 损坏/值非法（%s）：按未设置处理"
+                  % (ops.get("parse_error") or "值非法"))
+        else:
+            when = vals.get("applied_at")
+            print("    在场 → per_scope=%s, total=%s（批准人 %s%s）"
+                  % (vals.get("repair_per_scope_limit", "未设置"),
+                     vals.get("repair_total_limit", "未设置"),
+                     vals.get("approved_by", "未署名"),
+                     " @ " + when if when else ""))
+
+    rec = info["latest_recovery"]
+    print("⑥ 最近恢复台账:")
+    if rec is None:
+        print("    无（.pd/recoveries 不存在或为空）")
+    elif rec.get("parse_error"):
+        print("    %s（JSON 损坏：%s）" % (rec["file"], rec["parse_error"]))
+    else:
+        r = rec.get("record") or {}
+        print("    %s（action=%s, 批准人=%s, before_stage=%s, "
+              "as_node=%s%s）"
+              % (rec["file"], r.get("action"), r.get("approved_by"),
+                 r.get("before_stage"), r.get("as_node"),
+                 "，已应用" if r.get("applied") else "，未应用"))
+        if r.get("next"):
+            print("    next: %s" % r.get("next"))
+
+    junk = info["acceptance_junk_streaks"]
+    print("⑦ 验收占位废件连败（熔断阈值 %d）:" % _JUNK_RETRY_CAP)
+    if junk is None:
+        print("    不在场（无 acceptance-junk-retries.json 台账）")
+    elif junk.get("parse_error"):
+        print("    在场但不可解析：%s" % junk["parse_error"])
+    else:
+        streaks = junk.get("streaks") or {}
+        if not streaks:
+            print("    在场（空台账：无占位废件连败记录）")
+        for scope in sorted(streaks):
+            print("    %s: 连败 %s/%d"
+                  % (scope, streaks[scope], _JUNK_RETRY_CAP))
+
+
+def cmd_explain(pdir, args):
+    """只读解释运行现场：停在哪个 stage、为何 HALT、预算与门禁长什么样。
+
+    生产事故背景：LangGraph 检查点是 channel-delta 存储，latest 快照常
+    见 stage=null 假象（branch:to:* 是不可解码 msgpack、通道值是标量、
+    later-wins 按 rowid）——每次 HALT 都要精读 8 个模块 + 手写解码脚本
+    才知道「停在哪、为什么、怎么办」。explain 把 dump_halt.py 泛化为
+    一条命令。合并口径同 contract：按写入顺序 later-wins 重放通道差分、
+    忽略 branch:to:*（复用 _merge_channel_writes/_decode_write_value）。
+    纯只读：不写任何文件、不读 run.json、不持 _RunLock、不要求
+    stage==HALT；仅 --json 时把同一份摘要落到 .pd/state-explain.json
+    （观测快照，非状态写入）。定位失败/解码器缺失 → 明确报错 + 退出码 2。
+    """
+    try:
+        self_dir, db_path = _locate_checkpoints(
+            pdir, getattr(args, "db", None))
+    except _LocateError as exc:
+        print("[pdstate] [explain] %s" % exc)
+        return 2
+    thread_id = getattr(args, "thread_id", None) or "qchain_session"
+    try:
+        state, n_rows, n_skip = _merge_channel_writes(db_path, thread_id)
+    except ImportError:
+        print("[pdstate] [explain] 缺少 msgpack/ormsgpack，无法解码通道写入")
+        return 2
+    except sqlite3.Error as exc:
+        print("[pdstate] [explain] 读检查点库失败: %s" % exc)
+        return 2
+
+    info = _explain_collect(self_dir, db_path, thread_id,
+                            state, n_rows, n_skip)
+    if getattr(args, "json", False):
+        out_path = os.path.join(self_dir, ".pd", "state-explain.json")
+        try:
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            tmp_name = out_path + ".tmp"
+            with open(tmp_name, "w", encoding="utf-8") as fh:
+                json.dump(_json_safe(info), fh, ensure_ascii=False,
+                          indent=2, sort_keys=True)
+            os.replace(tmp_name, out_path)  # 原子替换，不留半截快照
+        except OSError as exc:
+            print("[pdstate] [explain] 观测快照落盘失败（%s）: %s"
+                  % (out_path, exc))
+            return 2
+        print("[pdstate] explain --json：观测快照已落盘")
+        print("[pdstate] 快照: %s" % out_path)
+        return 0
+    _explain_render(info)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="运行契约与候选提交")
     ap.add_argument("project", help="项目目录（self/）")
@@ -855,6 +1242,15 @@ def main():
                    help="检查点 thread（与 recover 同缺省）")
     p.add_argument("--db", default=None,
                    help="显式指定检查点库路径（缺省按 self/项目根自动定位）")
+    # WP-12：HALT/现场可观测——只读解释，默认零写入
+    p = sub.add_parser("explain")
+    p.add_argument("--thread-id", default="qchain_session",
+                   help="检查点 thread（与 recover/contract 同缺省）")
+    p.add_argument("--db", default=None,
+                   help="显式指定检查点库路径（缺省按 self/项目根自动定位）")
+    p.add_argument("--json", action="store_true",
+                   help="把同一份摘要落到 .pd/state-explain.json"
+                        "（默认只打印纯文本，零写入）")
     args = ap.parse_args()
     pdir = os.path.abspath(args.project)
     if not os.path.isdir(pdir):
@@ -892,6 +1288,11 @@ def main():
     if args.cmd == "contract":
         # 只读查询：看的是检查点状态，不读 run.json、不持 _RunLock、不写任何文件
         return cmd_contract(pdir, args)
+
+    if args.cmd == "explain":
+        # 只读观测：看的是检查点状态与 .pd 台账，不读 run.json、不持 _RunLock；
+        # 默认零写入（--json 只落观测快照本身，不是状态写入）
+        return cmd_explain(pdir, args)
 
     if args.cmd == "init":
         with _RunLock(pdir):

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-TOOL_VERSION = "1.1"
+TOOL_VERSION = "1.2"
 r"""render_smoke.py — 双模视觉冒烟：把最易出渲染事故的页面渲染成 PNG 供真人复核
 
 背景（§19 事故复盘）：结构门禁全绿 ≠ 排版正确。曾出现 PDF 选项整段空白、
@@ -19,7 +19,8 @@ pdftoppm 渲染成 PNG，落入审读包目录的 smoke/ 子目录，并打印�
   - 渲染  pdftoppm -r 150 -png -f N -l N（MiKTeX 自带；找不到 → problem）
   - 输出  <self>/.pd/review/smoke/（沿用 make_review_pack.py 的 .pd/review
           审读包目录约定）：student-p1.png、student-opts-p3.png 等，
-          以及 smoke-manifest.json（PNG 清单 / 页码 / 命中模式）
+          smoke-manifest.json（PNG 清单 / 页码 / 命中模式），以及
+          machine-check.json（确定性像素指标，v1.2 起自动生成）
   - 报告  统一证据格式（schema_version 2）经 evidence.write_report 落盘，
           默认 <self>/.pd/reports/render_smoke.json（--json 可改）
 
@@ -39,9 +40,11 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
+import zlib
 
 for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, "reconfigure"):
@@ -50,6 +53,12 @@ for stream in (sys.stdout, sys.stderr):
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPTS)
 import evidence  # noqa: E402
+import png_probe  # noqa: E402  # 复用其 filter 还原器做无 Pillow 的退化解码
+
+try:
+    from PIL import Image  # noqa: E402  # Pillow 可用则像素访问走 PIL
+except ImportError:  # 退化路径见 _stdlib_rgb_pixels（纯 stdlib 解码）
+    Image = None
 
 TOOL_NAME = "render_smoke.py"
 LOG = "[render_smoke]"
@@ -69,6 +78,22 @@ DEFAULT_REPORT_REL = os.path.join(".pd", "reports", "render_smoke.json")
 #: 已知 PDF 基名白名单与 --pdfs 缺省值（双模交付的固定文件名）
 PDF_NAMES = ("student", "teacher")
 DEFAULT_PDFS = "student,teacher"
+
+# ---------------------------------------------------------------------------
+# machine-check（v1.2，WP-11）：确定性像素指标（无模型参与，可复算复核）。
+# 算法与判定阈值移植自现场 D:\teaching\...\self\.pd\review\machine_check_gen.py
+#（只读蓝本），保持口径一致：INK_THRESHOLD=200（RGB 任一通道 <200 为墨）、
+# BANDS=10 纵向分带、GRID=10 网格覆盖（宽>1200 时行采样 step_x=2）。
+# ---------------------------------------------------------------------------
+MACHINE_CHECK_SCHEMA = "qchain-smoke-machine-check/1"
+MACHINE_CHECK_NAME = "machine-check.json"
+INK_THRESHOLD = 200          # RGB 任一通道 < 200 视为墨（蓝本口径）
+BANDS = 10                   # 纵向分带数
+GRID = 10                    # 网格覆盖划分数（10x10 = 100 格）
+BAND_DENSITY_FLOOR = 0.01    # content band 截尾阈值（排除页底 margin）
+CHECK_BAND_MIN = 0.005        # no_band_collapse：content_band_min_density >=
+CHECK_WHOLE_GAP_RATIO = 0.25  # no_whole_gap：max_blank_run_px <= 页高 25%
+CHECK_GRID_COVERED = 0.3     # grid_covered：grid_coverage >=
 
 try:
     import fitz  # PyMuPDF
@@ -200,6 +225,267 @@ def smoke_one_pdf(pdftoppm, self_dir, name, smoke_dir, problems):
     return items
 
 
+# ---------------------------------------------------------------------------
+# machine-check：确定性像素指标（v1.2，WP-11）
+# ---------------------------------------------------------------------------
+def _stdlib_rgb_pixels(path):
+    r"""无 Pillow 环境的退化 PNG 解码 → (w, h, pixel_fn)，pixel_fn(x,y)→RGB。
+
+    复用 png_probe 的 filter 还原件（_paeth/_unfilter/_channels），只补
+    chunk 遍历与 PLTE 调色板。支持 8 位深、非隔行、色型 0/2/3/4/6——
+    pdftoppm 产出固定为 8-bit RGB（色型 2），测试合成的最小 PNG 亦在此
+    集合内，足够覆盖冒烟图来源。
+    """
+    with open(path, "rb") as f:
+        data = f.read()
+    if not data.startswith(png_probe.PNG_SIGNATURE):
+        raise png_probe.PngProbeError("不是 PNG 文件（签名不匹配）")
+    pos = len(png_probe.PNG_SIGNATURE)
+    ihdr = None
+    palette = None
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
+        pos += 8
+        body = data[pos:pos + length]
+        if len(body) != length:
+            raise png_probe.PngProbeError(
+                "PNG 数据被截断（chunk %r）" % ctype.decode("latin-1"))
+        pos += length + 4  # 跳过 CRC
+        if ctype == b"IHDR":
+            ihdr = body
+        elif ctype == b"PLTE":
+            palette = [tuple(body[i:i + 3]) for i in range(0, len(body), 3)]
+        elif ctype == b"IDAT":
+            idat.extend(body)
+        elif ctype == b"IEND":
+            break
+    if ihdr is None or len(ihdr) < 13:
+        raise png_probe.PngProbeError("PNG 缺少 IHDR 或 IHDR 长度非法")
+    if not idat:
+        raise png_probe.PngProbeError("PNG 缺少 IDAT")
+    w, h, bit_depth, color_type, comp, filt, interlace = struct.unpack(
+        ">IIBBBBB", ihdr[:13])
+    if w <= 0 or h <= 0:
+        raise png_probe.PngProbeError("PNG 尺寸非法: %dx%d" % (w, h))
+    if interlace != 0:
+        raise png_probe.PngProbeError(
+            "不支持隔行扫描 PNG（pdftoppm 不产出此类文件）")
+    if comp != 0 or filt != 0:
+        raise png_probe.PngProbeError("不支持的 PNG 压缩/过滤方法")
+    nch = png_probe._channels(color_type)
+    if nch is None:
+        raise png_probe.PngProbeError("不支持的 PNG 颜色类型 %d" % color_type)
+    if bit_depth != 8:
+        raise png_probe.PngProbeError("仅支持 8 位深 PNG（当前 %d）" % bit_depth)
+    if color_type == 3 and not palette:
+        raise png_probe.PngProbeError("调色板 PNG 缺少 PLTE")
+    raw = zlib.decompress(bytes(idat))
+    rows = png_probe._unfilter(raw, w, h, nch, w * nch)
+    if color_type in (0, 4):
+        def pixel(x, y, _rows=rows, _nch=nch):
+            v = _rows[y][x * _nch]
+            return (v, v, v)
+    elif color_type in (2, 6):
+        def pixel(x, y, _rows=rows, _nch=nch):
+            row = _rows[y]
+            b = x * _nch
+            return (row[b], row[b + 1], row[b + 2])
+    else:  # color_type == 3：调色板索引
+        def pixel(x, y, _rows=rows, _palette=palette):
+            return _palette[_rows[y][x]]
+    return w, h, pixel
+
+
+def _load_pixels(path):
+    """返回 (w, h, pixel_fn)；pixel_fn(x, y) → (r, g, b)。
+
+    Pillow 可用走 PIL；否则退化纯 stdlib 解码（_stdlib_rgb_pixels）。
+    依赖缺失不构成不产出 machine-check 的理由。
+    """
+    if Image is not None:
+        img = Image.open(path).convert("RGB")
+        w, h = img.size
+        px = img.load()
+        return w, h, lambda x, y: px[x, y]
+    return _stdlib_rgb_pixels(path)
+
+
+def analyze_image(path):
+    r"""单张 PNG 的确定性像素指标（移植现场 machine_check_gen.py 算法）。
+
+    返回 metrics dict；文件缺失 → {"error": "not found"}；解码失败 →
+    {"error": ...}。绝不抛出：单图指标失败只降级为 per-image error，
+    不反转冒烟的建议性性质（硬门槛在 deliver.py，最终裁定在真人复核）。
+
+    指标口径（与现场蓝本一致，可复算复核）：
+      - is_ink：RGB 任一通道 < INK_THRESHOLD(200)
+      - 行采样 step_x=2（仅宽 > 1200 时）
+      - band_density：BANDS=10 纵向分带墨量密度（round 5 位）
+      - content_band_min_density：只统计 0..最后一条密度 >= 0.01 的带
+        （排除页底 margin）；无内容带时为 0.0
+      - max_blank_run_px：最长连续「墨量 < 正文宽 0.5%」的行数
+        （正文宽 = 左右裁白边后的列墨范围）
+      - grid_coverage：GRID x GRID 网格有墨格占比（round 4 位）
+    """
+    if not os.path.isfile(path):
+        return {"error": "not found"}
+    try:
+        w, h, pixel = _load_pixels(path)
+    except Exception as e:  # PngProbeError / OSError / zlib / struct / PIL
+        return {"error": "png 解码失败: %s" % e}
+    step_x = 2 if w > 1200 else 1
+    xs = range(0, w, step_x)
+    n_xs = len(xs)
+    rows_ink = []
+    grid_ink = set()
+    band_ink = [0] * BANDS
+    band_samples = [0] * BANDS
+    ink_total = 0
+    sample_total = 0
+    for y in range(h):
+        row_ink = 0
+        gy = min(GRID - 1, y * GRID // h)
+        band = min(BANDS - 1, y * BANDS // h)
+        for x in xs:
+            r, g, b = pixel(x, y)
+            if r < INK_THRESHOLD or g < INK_THRESHOLD or b < INK_THRESHOLD:
+                row_ink += 1
+                grid_ink.add((min(GRID - 1, x * GRID // w), gy))
+        rows_ink.append(row_ink)
+        band_ink[band] += row_ink
+        band_samples[band] += n_xs
+        ink_total += row_ink
+        sample_total += n_xs
+    # 列墨量（全宽、行采样 2）→ 左右裁白边 → 正文宽 → 空白行阈值
+    col_ink = [0] * w
+    for y in range(0, h, 2):
+        for x in range(w):
+            r, g, b = pixel(x, y)
+            if r < INK_THRESHOLD or g < INK_THRESHOLD or b < INK_THRESHOLD:
+                col_ink[x] += 1
+    left = right = -1
+    for x in range(w):
+        if col_ink[x] > 0:
+            if left < 0:
+                left = x
+            right = x
+    body_w = max(1, right - left + 1)
+    # rows_ink 按 step_x 采样累计，阈值必须按**采样后**列数取 1%：
+    # 原式 body_w*0.005 在 step_x=2 时等价 1%，step_x=1（窄页）时只有 0.5%，
+    # 同一条"空白带"判据在两种页宽下口径不一致（2026-11-22 审计）。
+    sampled_w = max(1, len(range(0, w, step_x)))
+    blank_floor = max(1, int(sampled_w * 0.01))
+    max_blank_run = 0
+    run = 0
+    for v in rows_ink:
+        if v < blank_floor:
+            run += 1
+            if run > max_blank_run:
+                max_blank_run = run
+        else:
+            run = 0
+    band_density = []
+    for i in range(BANDS):
+        band_density.append(round(band_ink[i] / band_samples[i], 5)
+                             if band_samples[i] else 0.0)
+    grid_cov = round(len(grid_ink) / (GRID * GRID), 4)
+    last = None
+    for i, d in enumerate(band_density):
+        if d >= BAND_DENSITY_FLOOR:
+            last = i
+    if last is None:
+        interior_min = 0.0
+        content_count = 0
+    else:
+        content_bands = band_density[:last + 1]
+        interior_min = min(content_bands)
+        content_count = len(content_bands)
+    return {
+        "size": [w, h],
+        "ink_total_ratio": (round(ink_total / sample_total, 5)
+                            if sample_total else 0.0),
+        "band_density": band_density,
+        "content_band_min_density": round(interior_min, 5),
+        "content_bands_count": content_count,
+        "max_blank_run_px": int(max_blank_run),
+        "grid_coverage": grid_cov,
+    }
+
+
+def checks_for_metrics(metrics):
+    r"""三项机械判定（阈值与现场 machine_check_gen.py 一致）。纯函数。
+
+    no_band_collapse：content_band_min_density >= 0.005
+    no_whole_gap    ：max_blank_run_px <= 页高 25%
+    grid_covered    ：grid_coverage >= 0.3
+    """
+    if "error" in metrics:
+        return {}
+    h = (metrics.get("size") or [0, 0])[1]
+    return {
+        "no_band_collapse": bool(
+            metrics.get("content_band_min_density", 0.0) >= CHECK_BAND_MIN),
+        "no_whole_gap": bool(
+            metrics.get("max_blank_run_px", 0) <= int(h * CHECK_WHOLE_GAP_RATIO)),
+        "grid_covered": bool(
+            metrics.get("grid_coverage", 0.0) >= CHECK_GRID_COVERED),
+    }
+
+
+def build_machine_check(smoke_dir, items):
+    r"""按 smoke-manifest items 逐图计算指标 → machine-check 文档 dict。
+
+    结构（schema qchain-smoke-machine-check/1，对齐现场版本）：per-image
+    metrics + checks + judgment，overall 汇总 pass/suspect/error 计数与
+    status。幂等：重跑覆盖重算，指标确定性可复核。
+    """
+    images = {}
+    for it in items:
+        name = os.path.basename(str(it.get("png") or ""))
+        if not name or name in images:
+            continue
+        rec = dict(analyze_image(os.path.join(smoke_dir, name)))
+        if "error" not in rec:
+            checks = checks_for_metrics(rec)
+            rec["checks"] = checks
+            rec["judgment"] = "pass" if all(checks.values()) else "suspect"
+        images[name] = rec
+    pass_n = sum(1 for r in images.values() if r.get("judgment") == "pass")
+    suspect_n = sum(1 for r in images.values() if r.get("judgment") == "suspect")
+    error_n = sum(1 for r in images.values() if "error" in r)
+    if error_n or not images:
+        status = "error"
+    elif suspect_n:
+        status = "suspect"
+    else:
+        status = "pass"
+    return {
+        "schema": MACHINE_CHECK_SCHEMA,
+        "description": (
+            "确定性像素分析（无模型参与，可复算复核）：每张冒烟 PNG 的"
+            "分带墨量密度 / 最长空白行 / 网格覆盖。判定阈值：no_band_collapse"
+            "（content_band_min_density>=%.3f）、no_whole_gap"
+            "（max_blank_run_px<=%d%%页高）、grid_covered（grid_coverage>=%.1f）。"
+            "与 human-review.json（真人目视判定）构成双通道证据：机器指标供"
+            "复核参考，无图像输入的验收员据此替代目视。"
+            % (CHECK_BAND_MIN, int(CHECK_WHOLE_GAP_RATIO * 100),
+               CHECK_GRID_COVERED)),
+        "ink_threshold_rgb": INK_THRESHOLD,
+        "bands": BANDS,
+        "grid": GRID,
+        "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "images": images,
+        "overall": {
+            "status": status,
+            "pass": pass_n,
+            "suspect": suspect_n,
+            "error": error_n,
+            "total": len(images),
+        },
+    }
+
+
 def print_checklist(items, smoke_dir):
     """打印真人复核清单（终端文本）。"""
     print("=" * 64)
@@ -214,6 +500,11 @@ def print_checklist(items, smoke_dir):
     log("  ② 有无乱码/双重转义（如 \\\\fillin、\\\\textbackslash 字面泄漏）")
     log("  ③ 图片是否在位（无缺失图占位/排版坍塌）")
     log("说明：冒烟为建议性检查——渲染成功即 PASS，可疑与否由真人判断。")
+    if os.path.isfile(os.path.join(smoke_dir, MACHINE_CHECK_NAME)):
+        log("machine-check.json 已生成于同目录（确定性像素指标，供复核参考）。")
+    log("复核完成后请把逐张判定写入同目录 human-review.json"
+        "（schema qchain-smoke-human-review/1）——流水线 t4 人工复核断点"
+        "据此放行，验收模型无图像输入时以该双通道证据替代目视。")
     print("=" * 64)
 
 
@@ -262,9 +553,22 @@ def run_smoke(self_dir, pdfs=None, report_path=None):
             items.extend(smoke_one_pdf(pdftoppm, self_dir, name,
                                        smoke_dir, problems))
 
-    # 3. smoke-manifest.json（渲染成功才写；目录约定沿用 make_review_pack）
+    # 3. smoke-manifest.json + machine-check.json（渲染成功才写；目录约定
+    #    沿用 make_review_pack。machine-check 为确定性像素指标，v1.2 起生成）
     manifest_path = None
+    machine_check_rel = None
     if items:
+        mc_doc = build_machine_check(smoke_dir, items)
+        machine_check_path = os.path.join(smoke_dir, MACHINE_CHECK_NAME)
+        try:
+            evidence.write_report(machine_check_path, mc_doc)
+        except OSError as e:
+            problems.append("machine-check.json 落盘失败: %s" % e)
+        else:
+            machine_check_rel = (os.path.relpath(machine_check_path, self_dir)
+                                 .replace(os.sep, "/"))
+            log("machine-check 已生成: %s（overall=%s）"
+                % (machine_check_rel, mc_doc["overall"]["status"]))
         manifest = {
             "schema_version": evidence.SCHEMA_VERSION,
             "tool": TOOL_NAME,
@@ -276,6 +580,7 @@ def run_smoke(self_dir, pdfs=None, report_path=None):
             "pdfs": sorted(pdfs_present),
             "png_count": len(items),
             "items": items,
+            "machine_check": machine_check_rel,
             "advisory": True,
         }
         manifest_path = os.path.join(smoke_dir, "smoke-manifest.json")
@@ -304,6 +609,7 @@ def run_smoke(self_dir, pdfs=None, report_path=None):
             "smoke_dir": os.path.relpath(smoke_dir, self_dir).replace(os.sep, "/"),
             "manifest": (os.path.relpath(manifest_path, self_dir).replace(os.sep, "/")
                          if manifest_path else None),
+            "machine_check": machine_check_rel,
             "png_count": len(items),
             "requested_pdfs": requested,
             "pdfs": sorted(pdfs_present),
@@ -346,7 +652,8 @@ def main(argv=None):
     if args.format == "json":
         print(json.dumps({"status": report["status"], "problems": problems,
                           "items": items,
-                          "manifest": report["evidence"]["manifest"]},
+                          "manifest": report["evidence"]["manifest"],
+                          "machine_check": report["evidence"].get("machine_check")},
                          ensure_ascii=False, indent=2))
     else:
         if items:

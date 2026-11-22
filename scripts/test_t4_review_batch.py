@@ -1186,5 +1186,55 @@ class TestT12ScopeReuse(T04Base):
             graph_edges.END)
 
 
+class TestT13BatchPinning(T04Base):
+    """WP-10 内容钉死：T4 验收批 resume 重入不重建换 id（事故回归）。
+
+    事故现场：resume 在未派发边界重入 node_t4_plan_review → 旧版换新 uuid
+    重建双批次（bat-t4-452cd385 / bat-t4-6b1062c6）→ 工具侧
+    STALE_OR_AMBIGUOUS_BATCH + 孤儿 pending 派发单。
+    """
+
+    def test_t13_replan_pins_batch_when_content_stable(self):
+        from workflow.nodes import agent_evidence
+        self_dir = make_self(self.d, ("sec1", "sec2"))
+        state1 = base_state(self_dir, ("sec1", "sec2"))
+        patch1 = self.plan(state1)
+        self.assertEqual(patch1["stage"], "T4_REVIEW_PENDING")
+        batch_id = patch1["batch_id"]
+        req_dir = os.path.join(self_dir, ".pd", "agent-requests")
+        files_before = sorted(os.listdir(req_dir))
+        ids1 = [r["dispatch_id"] for r in self.requests_of(state1)]
+
+        # resume 重入：内容未变 → 钉死复用既有批次（不换 id、不重写请求）
+        state2 = base_state(self_dir, ("sec1", "sec2"))
+        patch2 = self.plan(state2)
+        self.assertEqual(patch2["stage"], "T4_REVIEW_PENDING")
+        self.assertEqual(patch2["batch_id"], batch_id)
+        self.assertEqual([r["dispatch_id"] for r in self.requests_of(state2)],
+                         ids1)
+        self.assertEqual(sorted(os.listdir(req_dir)), files_before)
+        self.assertTrue(any("钉死复用" in line for line in patch2["history"]))
+        # 索引 plan_digest 与重写后的计划一致：工具侧摘要校验恒通过
+        plan_path = os.path.join(self_dir, t4nodes.DISPATCH_PLAN_REL)
+        index = agent_evidence.load_batch_index(self_dir, batch_id)
+        self.assertEqual((index or {}).get("plan_digest"), sha(plan_path))
+        # 内容签名留档（审计）
+        self.assertTrue((index or {}).get("content_signature"))
+
+    def test_t13_content_change_rebuilds_new_batch(self):
+        """切片 qid/内容变化 → 签名失配 → 拒钉重建新批次。"""
+        self_dir = make_self(self.d, ("sec1", "sec2"))
+        state1 = base_state(self_dir, ("sec1", "sec2"))
+        patch1 = self.plan(state1)
+        with open(os.path.join(self_dir, "sec1.tex"), "a",
+                  encoding="utf-8", newline="") as f:
+            f.write("\n% qid: sec1-extra\n")
+        state2 = base_state(self_dir, ("sec1", "sec2"))
+        patch2 = self.plan(state2)
+        self.assertEqual(patch2["stage"], "T4_REVIEW_PENDING")
+        self.assertNotEqual(patch2["batch_id"], patch1["batch_id"])
+        self.assertFalse(any("钉死复用" in line for line in patch2["history"]))
+
+
 if __name__ == "__main__":
     unittest.main()

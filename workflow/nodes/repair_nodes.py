@@ -10,12 +10,14 @@ PASS 才解除“本次未解决”标记；全局累计永不重置。
 
 import json
 import os
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional, Tuple
 from ..state import ShrinkCoursewareState
 from .. import repair_budget
 from .. import recovery
+from .. import issues as issues_mod
 from ..adapters.script_runner import ScriptRunner
-from .agent_nodes import build_request, write_request_file, run_dispatch, snapshot
+from .agent_nodes import (build_request, write_request_file, run_dispatch,
+                          snapshot, _dispatch_target_sec)
 
 
 def _halt_repair(state: ShrinkCoursewareState, history: List[str], plan: Dict[str, Any],
@@ -70,6 +72,189 @@ def _failure_cause(state: ShrinkCoursewareState) -> str:
     return "content"
 
 
+# ---------------------------------------------------------------------------
+# WP-13（no-change 自纠路由，fix-plan-20261119）：失败门禁报告 → 返修单
+# context.report_issues；报告可定位目标与被派发目标对不上 → 误路由。
+# ---------------------------------------------------------------------------
+
+#: repair_reason 文本片段 → (state 门禁通道, 门禁名, 报告兜底相对路径)。
+#: 先匹配者胜；reason 未命中 / 通道无报告 / 磁盘报告也缺失 → report_issues
+#: 为空（run_dispatch 对空 report_issues 维持原 no-change HALT，绝不误判）。
+_REASON_GATE_MAP: List[Tuple[str, str, str, str]] = [
+    ("渲染质量门禁未通过", "render_gate", "check_render", ".pd/reports/check_render.json"),
+    ("构建排版未通过", "build_gate", "build", ".pd/reports/build.json"),
+    ("对话层结构或泄露检查未通过", "dialogue_gate", "check_dialogue", ".pd/reports/check_dialogue.json"),
+    ("编号结构检查未通过", "check_numbering_gate", "check_numbering", ".pd/reports/check_numbering.json"),
+    ("教学语义与自足性门禁未通过", "pedagogy_gate", "check_pedagogy", ".pd/reports/check_pedagogy.json"),
+    ("来源忠实性门禁未通过", "fidelity_gate", "check_fidelity", ".pd/reports/check_fidelity.json"),
+    ("语义审读门禁未通过", "semantic_gate", "check_semantic", ".pd/reports/check_semantic.json"),
+    # WP-6 之后 semantic_nodes 新产两类 reason，此前不在表内 → report_issues 恒空，
+    # 返修专员拿不到定位信息（2026-11-22 审计）。
+    ("语义审读未通过", "semantic_gate", "check_semantic", ".pd/reports/check_semantic.json"),
+    ("对话层预检未通过", "dialogue_gate", "check_dialogue", ".pd/reports/check_dialogue.json"),
+    ("产物血缘链断裂", "provenance_gate", "check_provenance", ".pd/reports/check_provenance.json"),
+    ("教学预算或题量规划不合规", "budget_gate", "check_budget", ".pd/reports/check_budget.json"),
+    ("教学预算或翻转教案检查未通过", "budget_gate", "check_budget", ".pd/reports/check_budget.json"),
+    ("双版防泄露检查未通过", "compare_gate", "compare_versions", ".pd/reports/compare.json"),
+    ("compare 存在疑似泄露项", "compare_gate", "compare_versions", ".pd/reports/compare.json"),
+    ("选择题选项随机打乱未通过", "shuffle_gate", "check_shuffle", ".pd/reports/shuffle_options.json"),
+    ("教学验收未通过", "acceptance_gate", "check_acceptance", ""),
+]
+
+#: report_issues 截断上限（渲染类报告的条目数可能远超定位所需）。
+_REPORT_ISSUES_CAP = 50
+
+
+def _resolve_gate_report(state: ShrinkCoursewareState, reason: str, self_dir: str
+                          ) -> Tuple[Optional[Dict[str, Any]], str]:
+    """repair_reason → (失败门禁报告 dict or None, gate 名)。
+
+    报告路径解析路线（WP-13）：
+      1. reason 命中映射表 → 优先取 state 门禁通道里的 GateReport
+         （门禁失败路由返修时，_routed_failure 已把整份报告写进对应通道）；
+      2. 通道缺失/为空 → 读磁盘报告 ``.pd/reports/<report>.json`` 兜底，
+         包装成 ``{"raw_report": ...}`` 交给 issues.normalize_report 统一解析。
+    """
+    for marker, channel, gate_name, fallback_rel in _REASON_GATE_MAP:
+        if not marker or marker not in reason:
+            continue
+        report = state.get(channel)
+        if isinstance(report, dict) and (
+                report.get("raw_report") is not None or report.get("issues")):
+            return report, gate_name
+        if fallback_rel:
+            path = os.path.join(self_dir, *fallback_rel.replace("\\", "/").split("/"))
+            if os.path.isfile(path):
+                try:
+                    with open(path, "r", encoding="utf-8-sig") as f:
+                        raw = json.load(f)
+                except (OSError, ValueError):
+                    raw = None
+                if isinstance(raw, dict):
+                    return {"raw_report": raw}, gate_name
+        return None, gate_name
+    return None, ""
+
+
+def _collect_report_issues(state: ShrinkCoursewareState, reason: str,
+                           self_dir: str) -> List[Dict[str, Any]]:
+    """失败门禁报告 → 返修单 context.report_issues（≤50 条，best-effort）。
+
+    条目形状 ``{code, message, qid?, scope?}``——与 issues.normalize_report
+    的 C2 issue 对齐，只留定位/复核所需字段。报告缺失/解析失败一律返回 []：
+    上下文增强绝不能阻断返修派发本身（空表在 run_dispatch 维持原 HALT）。
+    """
+    try:
+        report, gate_name = _resolve_gate_report(state, reason, self_dir)
+        if not report:
+            return []
+        c2 = issues_mod.normalize_report(report, gate_name)
+    except Exception:
+        return []
+    out: List[Dict[str, Any]] = []
+    for issue in c2:
+        if not isinstance(issue, dict):
+            continue
+        entry: Dict[str, Any] = {
+            "code": str(issue.get("code") or ""),
+            "message": str(issue.get("message") or ""),
+        }
+        if issue.get("qid"):
+            entry["qid"] = str(issue["qid"])
+        if issue.get("scope"):
+            entry["scope"] = str(issue["scope"])
+        out.append(entry)
+        if len(out) >= _REPORT_ISSUES_CAP:
+            break
+    return out
+
+
+def _misroute_inheritance(state: ShrinkCoursewareState,
+                          target_sec: str) -> Optional[Dict[str, Any]]:
+    """WP-13 回环封口：目标曾被 no-change 误路由自纠改派过 → 新单继承标记。
+
+    run_dispatch 自纠改派时会在 dispatch_results 里给原派发单打
+    ``misrouted_targets`` 标记；之后 repair_section 若又为同一目标建新单
+    （典型：定位器再次误选该目标），新单 context 直接继承
+    auto_corrected_from / misrouted——该目标再次 no-change 即 [MISROUTE]
+    HALT，绝不二次自动改派（设计：单次自纠封顶）。
+    """
+    results = state.get("dispatch_results")
+    if not isinstance(results, dict):
+        return None
+    for old_id in reversed(list(results.keys())):
+        entry = results[old_id]
+        if not isinstance(entry, dict):
+            continue
+        targets = entry.get("misrouted_targets")
+        if not isinstance(targets, list):
+            continue
+        if any(str(t) == str(target_sec) for t in targets):
+            misrouted = [str(t) for t in targets if str(t)]
+            if str(target_sec) not in misrouted:
+                misrouted.append(str(target_sec))
+            return {"auto_corrected_from": str(old_id), "misrouted": misrouted}
+    return None
+
+
+def _void_stale_inline_reservations(merged_state, target_sec, self_dir,
+                                    new_dispatch_id):
+    """Wave-3 遗留 B：退掉该 scope 已自纠但从未派发的内联纠偏预留。
+
+    事故形态：``_no_change_misroute`` 的内联纠偏单只随 patch 落 state、
+    **从不写** ``.pd/agent-requests/``（写了会留孤儿单触发
+    EVIDENCE_MISSING）。当图随后走到 ``node_repair_section`` 重建同 scope
+    正式返修单时，那张内联单永远不会再被派发，它的 reserved 预留却仍占着
+    ``by_scope`` 计数——1 轮误路由修烧 2 份额度。
+
+    识别口径（全部满足才退）：
+      1. 条目 scope == 本次 target_sec；
+      2. ``status == reserved`` 且未 void（committed/voided 一律不动）；
+      3. 派发单**从未落盘**（``.pd/agent-requests/<id>.json`` 不存在——
+         落过盘的是正式单，它的预留是活的）；
+      4. 已自纠来源：存在 ``dispatch_results[*]["misroute_corrected_to"]
+         == 条目 dispatch_id``（内联单的出生印记）。
+
+    退款原因固定 ``misrouted``（闭集成员；与 _no_change_misroute 对旧误派
+    单的 void 同款）。返回 ``{"patch": 合并后的退款 patch, "history": 追加
+    行}``；无可退 → ``{}``。幂等：重复调用对已 void 条目 noop。
+    """
+    results = merged_state.get("dispatch_results") or {}
+    corrected_ids = set()
+    for res in results.values():
+        if isinstance(res, dict):
+            cid = str(res.get("misroute_corrected_to") or "")
+            if cid:
+                corrected_ids.add(cid)
+    if not corrected_ids:
+        return {}
+    patch = {}
+    history = []
+    for entry in (merged_state.get("repair_attempt_log") or []):
+        if not isinstance(entry, dict):
+            continue
+        did = str(entry.get("dispatch_id") or "")
+        if (not did or did == new_dispatch_id
+                or str(entry.get("scope") or "") != str(target_sec)
+                or entry.get("status") != repair_budget.ATTEMPT_RESERVED
+                or entry.get("voided")):
+            continue
+        if did not in corrected_ids:
+            continue
+        req_path = os.path.join(self_dir, ".pd", "agent-requests", did + ".json")
+        if os.path.isfile(req_path):
+            continue  # 落过盘 → 正式单，预留是活的，不退
+        info = repair_budget.void_repair(
+            merged_state, did, repair_budget.VOID_MISROUTED)
+        if info.get("action") == "voided":
+            merged_state = {**merged_state, **(info.get("patch") or {})}
+            patch.update(info.get("patch") or {})
+            history.append(
+                f"Repair: 退掉 {target_sec} 已自纠未派发的内联预留 {did}"
+                f"（misrouted；避免 1 轮误路由修烧 2 份额度）")
+    return {"patch": patch, "history": history} if patch else {}
+
+
 def node_repair_section(state: ShrinkCoursewareState) -> Dict[str, Any]:
     """Dispatch targeted repair request for a specific section or LaTeX macro."""
     self_dir = state.get("self_dir") or state.get("project_root", ".")
@@ -107,6 +292,16 @@ def node_repair_section(state: ShrinkCoursewareState) -> Dict[str, Any]:
     # retry_count 保留为 legacy 展示字段（本回路累计安排的返修次数）；
     # 熔断判定已改由持久计数承担，dispatch ok 不再把它清零。
     retry_count = state.get("retry_count", 0) + 1
+    # WP-13：失败门禁的 issue 摘要随单携带（run_dispatch 的 no-change 分歧器
+    # 据此判「误路由 vs 真没修好」）；报告缺失/解析失败 → 空表 → 原 HALT 语义不变。
+    req_context: Dict[str, Any] = {"repair_reason": reason, "target_section": target_sec}
+    report_issues = _collect_report_issues(state, reason, self_dir)
+    if report_issues:
+        req_context["report_issues"] = report_issues
+    # WP-13 回环封口：同目标曾被自纠改派过 → 新单继承单次自纠标记。
+    inherited = _misroute_inheritance(state, target_sec)
+    if inherited:
+        req_context.update(inherited)
     req = build_request(
         state,
         stage="REPAIR",
@@ -115,7 +310,7 @@ def node_repair_section(state: ShrinkCoursewareState) -> Dict[str, Any]:
         artifacts=[tex_filename],
         instruction=f"【定点返修】原因: {reason}。请修改 {tex_filename} 并修复违规项。",
         command=f"python scripts/pdstate.py self/ submit {target_sec}",
-        context={"repair_reason": reason, "target_section": target_sec},
+        context=req_context,
         scope=target_sec
     )
     req_ref = write_request_file(self_dir, req)
@@ -124,6 +319,10 @@ def node_repair_section(state: ShrinkCoursewareState) -> Dict[str, Any]:
         f"Repair: 已派发 {target_sec} 返修任务 (第 {plan['attempt_no']} 次/本 scope，"
         f"全局第 {plan['patch']['repair_attempts_total']} 次，原因 {cause}"
         f"{'' if charged else '（不占内容额度）'}，派发单: {req_ref})")
+    if inherited:
+        history.append(
+            f"Repair: {target_sec} 此前曾被 no-change 误路由自纠改派过，"
+            f"本单继承单次自纠标记（再次 no-change 即 [MISROUTE] HALT）")
 
     # 计数 + 指纹 + 输入摘要与派发单在**同一次**状态更新里落盘（先持久化后派发）。
     budget_patch = plan["patch"]
@@ -133,6 +332,14 @@ def node_repair_section(state: ShrinkCoursewareState) -> Dict[str, Any]:
             req["dispatch_id"], plan["fingerprint"], input_digest, reason,
             cause=cause)
     ]
+    # Wave-3 遗留 B：正式单重建前，退掉同 scope 已自纠（auto_corrected_from
+    # 链）但从未落盘派发的内联纠偏预留——它永远不会被派发，却占着 by_scope
+    # 计数（1 轮误路由修烧 2 份额度）。对新单自身幂等（刚写盘的正式单跳过）。
+    inline_void = _void_stale_inline_reservations(
+        {**state, **budget_patch}, target_sec, self_dir, req["dispatch_id"])
+    if inline_void:
+        budget_patch.update(inline_void["patch"])
+        history.extend(inline_void["history"])
     return {
         **budget_patch,
         "repair_halt": None,
@@ -284,6 +491,16 @@ def node_repair_await(state: ShrinkCoursewareState) -> Dict[str, Any]:
         success_history=f"Repair: 产物 {target_sec} 已完成定点修改"
     )
     if res.get("stage") != "HALTED":
+        # WP-13：no-change 误路由自纠单原样放行——res 内的 repair_target /
+        # active_section / pending_dispatch 已指向新目标。这里若按旧
+        # target_sec 改写 active_section / 清 repair_target，会把纠正单打回
+        # 旧目标，自纠即失效。（旧误派单的退款由 agent_nodes._no_change_misroute
+        # 成功改派时按 misrouted 作废；本分支不重复处理。）
+        _pending = res.get("pending_dispatch")
+        _reroute_ctx = _pending.get("context") if isinstance(_pending, dict) else None
+        if (res.get("stage") == "REPAIR_LOOP" and isinstance(_reroute_ctx, dict)
+                and _reroute_ctx.get("auto_corrected_from")):
+            return res
         # 卡 06：不再 res["retry_count"] = 0（dispatch ok ≠ 问题已解决）。
         if target_sec in expected_sections:
             res["active_section"] = target_sec
@@ -292,4 +509,44 @@ def node_repair_await(state: ShrinkCoursewareState) -> Dict[str, Any]:
             res["active_section"] = None
             res["repair_target"] = None
             res["stage"] = "T3_CHECKS_PENDING"
+        # WP-9（fix-plan-20261119）：派发成功 → 预留确认提交（committed）。
+        # 这里只改 repair_attempt_log 的状态字段，绝不碰任何计数键——计数在
+        # plan_repair 预留时已 +1，提交不重复计费；REPAIR03 的“await 节点不得
+        # 改写预算键”不变量因此保持成立（log 键不在其禁改清单内）。
+        # 产物 sha 变化与 A16 认证空转都算合法提交：预留状态不允许在成功派发
+        # 后无限期挂起（void 原因闭集里没有它的出口，挂起等于永久占用）。
+        _commit = repair_budget.commit_repair(state, req["dispatch_id"])
+        if _commit["action"] == "committed":
+            res.update(_commit["patch"])
+            res["history"] = list(res.get("history") or []) + [
+                f"Repair: 派发 {req['dispatch_id']} 返修预留已确认提交"
+                f"（reserved→committed）"]
+    else:
+        # WP-9：no-change 真空置退款——派发层已判 no_change 且经 WP-13 分歧器
+        # 确认“无问题可修”（镜像 _no_change_misroute 返回 None 的守卫条件）：
+        # 该单的预留按 no_change_true 作废退款，不再白扣一次额度（事故：sec0
+        # 被误派 2 次返修却根本没问题可修，预算白白烧光）。
+        # 误路由 HALT（[MISROUTE]）与 missing_artifacts 等其它 HALT 不在此列。
+        _results = res.get("dispatch_results") or {}
+        _entry = _results.get(req["dispatch_id"]) if isinstance(_results, dict) else None
+        if isinstance(_entry, dict) and _entry.get("status") == "no_change":
+            _ctx = req.get("context") if isinstance(req.get("context"), dict) else {}
+            _issues = [i for i in (_ctx.get("report_issues") or [])
+                       if isinstance(i, dict)]
+            _target = _dispatch_target_sec(req)
+            _referenced: List[str] = []
+            for _issue in _issues:
+                _sec = issues_mod.locate_section(_issue)
+                if _sec and _sec not in _referenced:
+                    _referenced.append(_sec)
+            if (not _issues) or (not _target) \
+                    or (not _referenced) or (_target in _referenced):
+                _void = repair_budget.void_repair(
+                    state, req["dispatch_id"], repair_budget.VOID_NO_CHANGE_TRUE)
+                if _void["action"] == "voided":
+                    res.update(_void["patch"])
+                    res["history"] = list(res.get("history") or []) + [
+                        f"Repair: 派发 {req['dispatch_id']} 判定真空置"
+                        f"（无问题可修），返修预留已作废退款"
+                        f" void({repair_budget.VOID_NO_CHANGE_TRUE})"]
     return res

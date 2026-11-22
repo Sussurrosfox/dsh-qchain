@@ -304,5 +304,97 @@ class T03RequestNode(unittest.TestCase):
                             for h in out.get("history", [])))
 
 
+class T18SingleSourceOfTruth(unittest.TestCase):
+    """映射行解析收敛到 workflow/source_map.py 之后的一致性回归。
+
+    同一份 source-map.md 在 F2 结构校验（mapping_nodes）与 F3 忠实性门禁
+    （check_fidelity）必须得出同一结论：说明行两边都不算映射行；装饰写法
+    （`**SRC-009**`、`（1）SRC-008`、`src-001`、`SRC_007`）两边都判坏行；
+    BOM 首行两边都照常校验。此前三处各写一套正则，同一份文件一边过一边卡。
+    """
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="qct_map5_")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.self_dir = os.path.join(self.d, "self")
+        os.makedirs(self.self_dir)
+        from scripts import check_fidelity
+        self.f3 = check_fidelity
+
+    def _write_map(self, text, encoding="utf-8"):
+        with open(os.path.join(self.self_dir, "source-map.md"), "w",
+                  encoding=encoding) as f:
+            f.write(text)
+
+    def _both(self):
+        f2 = mn._validate_source_map(self.self_dir)
+        _rows, f3 = self.f3.parse_source_map(self.self_dir)
+        return f2, f3
+
+    def test_t18_doc_line_not_mapping_row(self):
+        self._write_map(
+            "# 来源映射\n\n"
+            "- 行格式：`source_id -> output_scope -> action -> status -> reason`\n"
+            "SRC-001 -> sec1 -> PRESERVE -> PRESERVED -> 原样保留\n")
+        f2, f3 = self._both()
+        self.assertEqual(f2, [], "说明行不该被 F2 当成坏行")
+        self.assertEqual(f3, [], "说明行不该被 F3 当成坏行")
+
+    def test_t19_decorated_bad_rows_flagged_by_both(self):
+        self._write_map(
+            "**SRC-009** -> sec1 -> PRESERVE -> PRESERVED -> 加粗装饰\n"
+            "（1）SRC-008 -> sec1 -> PRESERVE\n"
+            "src-001 -> sec1 -> PRESERVE -> PRESERVED -> 小写编号\n"
+            "SRC_007 -> sec1 -> PRESERVE -> PRESERVED -> 下划线编号\n")
+        f2, f3 = self._both()
+        self.assertEqual(
+            len([e for e in f2 if "映射行格式" in e]), 4,
+            "装饰写法是坏行，F2 必须逐条报错（不能静默跳过）：%r" % (f2,))
+        self.assertEqual(
+            len([e for e in f3 if e["code"] == "FIDELITY_MAP_ROW_FORMAT"]), 4,
+            "F3 必须与 F2 同结论：%r" % (f3,))
+
+    def test_t20_bom_first_line_validated_by_both(self):
+        # 用 utf-8 手工写单个 BOM：utf-8-sig 会写成双 BOM，断言会失真
+        self._write_map("\ufeffSRC-001 -> sec1 -> PRESERVE -> PRESERVED -> 带 BOM\n",
+                        encoding="utf-8")
+        f2, f3 = self._both()
+        self.assertEqual(f2, [])
+        self.assertEqual(f3, [])
+
+    def test_t21_lowercase_action_status_agree(self):
+        # F3 旧正则只认全大写（[A-Z_]+），同一条行 F2 过、F3 判格式错
+        self._write_map("SRC-001 -> sec1 -> preserve -> preserved -> 小写字段\n")
+        f2, f3 = self._both()
+        self.assertEqual(f2, [], "F2 一直接受小写并 upper() 后比词表")
+        self.assertEqual(f3, [], "F3 收敛后必须与 F2 一致")
+        rows, _issues = self.f3.parse_source_map(self.self_dir)
+        self.assertEqual(rows[0]["action"], "PRESERVE")
+        self.assertEqual(rows[0]["status"], "PRESERVED")
+
+    def test_t22_bad_vocabulary_reported_once_per_row(self):
+        self._write_map("SRC-001 -> sec1 -> SUMMARIZE -> DONE -> 词表外\n")
+        f2, f3 = self._both()
+        self.assertTrue(any("action=SUMMARIZE" in e for e in f2), f2)
+        self.assertTrue(any("status=DONE" in e for e in f2), f2)
+        self.assertEqual(
+            len([e for e in f3 if e["code"] == "FIDELITY_MAP_BAD_ACTION"]), 1,
+            f3)
+        self.assertEqual(
+            len([e for e in f3 if e["code"] == "FIDELITY_MAP_BAD_STATUS"]), 1,
+            f3)
+
+    def test_t23_scan_rows_match_brief(self):
+        from workflow import source_map as sm
+        self._write_map(VALID_MAP)
+        rows, issues = sm.scan_source_map(
+            os.path.join(self.self_dir, "source-map.md"))
+        self.assertEqual(issues, [])
+        brief = mn._source_map_brief(self.self_dir)
+        self.assertEqual([r["source_id"] for r in brief],
+                         [r["source_id"] for r in rows])
+        self.assertEqual(brief[0]["output_scope"], "sec0")
+
+
 if __name__ == "__main__":
     unittest.main()

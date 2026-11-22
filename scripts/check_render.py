@@ -162,6 +162,13 @@ KATEX_MACROS = {
     # 而整节返修（学生侧其实渲染正常，属假阳性）。
     "middle", "subsetneqq", "supsetneqq", "nsubseteq", "nsupseteq",
     "nleftrightarrow", "smallsetminus", "xlongequal", "leqslant", "geqslant",
+    # --- 长箭头族（已在随包 katex.min.js 0.16.9 中核验：U+27F6/U+27F5
+    # 等 symbol 定义，\longrightarrow 等为 KaTeX 原生支持）---
+    # 此前缺漏导致 sec2 的映射图 $x\longrightarrow...$ 被判“KaTeX 不支持
+    # 的宏”而 T3 渲染门禁直接 HALT（假阳性事故）。
+    "longrightarrow", "longleftarrow", "longleftrightarrow",
+    "Longleftarrow", "Longrightarrow", "Longleftrightarrow",
+    "longmapsto", "longmappedfrom",
 }
 # 白名单判定：剥掉反斜杠后的命令名（可能带 * 后缀）
 KATEX_EXTRA = {"qmathlit", "qrawhtml"}

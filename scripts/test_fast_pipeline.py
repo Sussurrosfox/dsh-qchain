@@ -364,7 +364,9 @@ class GRAPH05_Reachability(unittest.TestCase):
         self.assertIn("t2_join_sections", s["t2_dispatch_sections"])
         self.assertIn("t2_submit_and_check_sections", s["t2_join_sections"])
         self.assertIn("t2_assemble_main", s["t2_submit_and_check_sections"])
-        self.assertIn("t2_shuffle_options", s["t2_assemble_main"])
+        # WP-7（Wave-3）：装配 → 引擎登记对话 hook → shuffle。
+        self.assertIn("t2_register_hooks", s["t2_assemble_main"])
+        self.assertIn("t2_shuffle_options", s["t2_register_hooks"])
         self.assertIn("t3_checks", s["t2_shuffle_options"])
         self.assertIn("t3_build", s["t3_checks"])
         self.assertIn("t3_compare", s["t3_build"])
@@ -375,7 +377,9 @@ class GRAPH05_Reachability(unittest.TestCase):
         # 终审结果才有资格进入 final 门禁（t3_checks 第二趟）
         self.assertIn("t3_checks", s["t4_join_combined_review"])
         self.assertIn("t4_verify_acceptance", s["t3_checks"])
-        self.assertIn("t4_promote_and_deliver", s["t4_verify_acceptance"])
+        # WP-11（Wave-3）：验收通过 → 真人冒烟复核断点 → 交付。
+        self.assertIn("t4_human_review", s["t4_verify_acceptance"])
+        self.assertIn("t4_promote_and_deliver", s["t4_human_review"])
 
 
 # ---------------------------------------------------------------------------
@@ -837,6 +841,10 @@ class GRAPH02_EndToEndWiring(unittest.TestCase):
             node_t4_join_combined_review=fake_join_review_,
             node_t4_verify_acceptance=fake_pass(
                 "acceptance", "T4_ACCEPTED", acceptance_gate={"status": "PASS"}),
+            # WP-11（Wave-3）：本夹具只数 agent 调用数——真人复核断点用假节点
+            # 直放（真实断点行为由 test_human_review_nodes.py 专测）。
+            node_t4_human_review=fake_pass(
+                "human_review", "T4_HUMAN_REVIEWED"),
             node_t4_promote_and_deliver=fake_pass(
                 "deliver", "DELIVERED", promoted=True),
         )

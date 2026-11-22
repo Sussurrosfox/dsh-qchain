@@ -20,6 +20,15 @@
     else:
         计数 + 指纹 + 输入摘要随派发单**同一次**状态更新持久化（先落盘后派发）
 
+WP-9（fix-plan-20261119，返修预算事务化）：上一步“计数 + 1”语义细化为
+**预留**（reserve）——预留仍计入限额口径（committed + active reserved，
+防止刷单绕限）；派发成功由 repair_await 调 ``commit_repair`` 确认提交
+（log 标 committed）；误派（misrouted）/ 真空置（no_change_true）/ 恢复
+动作丢单（dropped_by_recovery）三类注定不消费的预留由 ``void_repair``
+作废退款：释放限额占用、log 条目标 voided + 原因（不物理删除，审计轨迹
+完整保留）。NO_PROGRESS 指纹与输入摘要标记不因退款清除——无进展熔断
+语义与退款互不相干。
+
 上限：legacy（缺省/旧检查点）每 scope 3 次、无全局上限（保留旧约定）；
 ``execution_profile == "faithful_fast"``（任务10/15 才接入）每 scope 2 次、全 run 6 次。
 也可经 ``state["repair_per_scope_limit"]`` / ``state["repair_total_limit"]`` 显式覆盖。
@@ -48,6 +57,22 @@ FAST_TOTAL_LIMIT = 6
 CAUSES = ("content", "contract", "asset", "environment",
           "deterministic", "infrastructure")
 CHARGED_CAUSES = ("content",)
+
+#: WP-9（fix-plan-20261119）：返修预留的生命周期三态（reserve-commit-void）。
+#: 旧日志条目无 status 字段 → 一律按 committed 视同（兼容 shim：旧单都是
+#: “创建即扣费”的已消费单，计数口径不变）。
+ATTEMPT_RESERVED = "reserved"
+ATTEMPT_COMMITTED = "committed"
+ATTEMPT_VOIDED = "void"
+
+#: WP-9 作废退款原因闭集：三类“注定不该烧额度”的路径（本次 run 的真实事故：
+#: 渲染定位器误路由到 sec0，sec0 被派 2 次返修却根本没有问题可修，预算被
+#: 白白烧光触发 repair_budget_exhausted 停机）。限额口径恒为
+#: committed + active reserved（voided 单释放占用、不再计数）。
+VOID_MISROUTED = "misrouted"             # 误路由自纠成功：被纠错的旧单退款
+VOID_NO_CHANGE_TRUE = "no_change_true"   # 真空置（无问题可修）：该单退款
+VOID_DROPPED_BY_RECOVERY = "dropped_by_recovery"  # 恢复动作丢弃挂起单：退款
+VOID_REASONS = (VOID_MISROUTED, VOID_NO_CHANGE_TRUE, VOID_DROPPED_BY_RECOVERY)
 
 
 def normalize_cause(cause: Any) -> str:
@@ -384,6 +409,130 @@ def load_ops_override(self_dir: Optional[str]) -> Dict[str, Any]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# WP-9（fix-plan-20261119）：reserve-commit-void 事务化记账 API。
+# 事故背景：plan_repair 曾在返修单创建时即永久扣费——渲染定位器误路由到
+# sec0 后，sec0 被派 2 次返修却根本没有问题可修，预算白白烧光触发
+# repair_budget_exhausted 停机；恢复动作丢弃挂起单、误路由自纠也都不退款。
+# 现约定：创建即【预留】（计数照加、计入限额口径）；成功派发确认提交；
+# 三类注定不消费的预留作废退款（原因闭集 VOID_REASONS）。
+# ---------------------------------------------------------------------------
+
+def _status_counts(log: List[Dict[str, Any]], scope: Optional[str] = None
+                   ) -> Dict[str, int]:
+    """统计 log 中 reserved / committed / voided 分解。
+
+    旧条目无 status 字段 → 一律按 committed 视同（兼容 shim：旧单都是
+    “创建即扣费”的已消费单，计数口径与旧版完全一致）。
+    """
+    sel = ([e for e in log if isinstance(e, dict) and e.get("scope") == scope]
+           if scope else [e for e in log if isinstance(e, dict)])
+    counts = {"reserved": 0, "committed": 0, "voided": 0}
+    for e in sel:
+        status = e.get("status")
+        if status == ATTEMPT_RESERVED:
+            counts["reserved"] += 1
+        elif status == ATTEMPT_VOIDED or e.get("voided"):
+            counts["voided"] += 1
+        else:
+            counts["committed"] += 1
+    return counts
+
+
+def _log_entry_index(log: List[Dict[str, Any]], dispatch_id: str) -> int:
+    """按 dispatch_id 找最近一条返修台账条目下标（找不到 → -1）。"""
+    want = str(dispatch_id or "")
+    for idx in range(len(log) - 1, -1, -1):
+        entry = log[idx]
+        if isinstance(entry, dict) and str(entry.get("dispatch_id") or "") == want:
+            return idx
+    return -1
+
+
+def commit_repair(state: Dict[str, Any], dispatch_id: str) -> Dict[str, Any]:
+    """WP-9 确认提交：派发成功（产物 sha 变化 / A16 认证空转）→ 预留钉死为 committed。
+
+    只改 ``repair_attempt_log`` 条目的状态字段——预留计数在 plan_repair
+    时已落账，提交不重复计费、不动物理计数（by_scope / total / by_cause）。
+    幂等：条目已 committed / 已 voided / 旧日志条目（无 status 字段 → 视同
+    committed 的兼容 shim）/ 找不到条目 → 一律 noop。
+    """
+    log = list(state.get("repair_attempt_log") or [])
+    idx = _log_entry_index(log, dispatch_id)
+    if idx < 0:
+        return {"action": "noop", "why": "no_log_entry", "patch": {}}
+    entry = log[idx]
+    if entry.get("status") != ATTEMPT_RESERVED or entry.get("voided"):
+        # 旧条目无 status（=committed shim）或已终态 → 不重复改写
+        return {"action": "noop",
+                "why": f"status={entry.get('status')!r}", "patch": {}}
+    log[idx] = {**entry, "status": ATTEMPT_COMMITTED}
+    return {"action": "committed", "patch": {"repair_attempt_log": log}}
+
+
+def void_repair(state: Dict[str, Any], dispatch_id: str, reason: str
+                ) -> Dict[str, Any]:
+    """WP-9 作废退款：预留单注定不消费（误派 / 真空置 / 恢复丢单）→ 释放限额占用。
+
+    * 仅对 ``status == "reserved"`` 的未作废条目生效：条目改标
+      ``status="void" + voided=True + void_reason``（不物理删除，审计轨迹
+      完整保留）；
+    * 该次预留从限额口径中释放：cause ∈ CHARGED_CAUSES 时
+      ``repair_attempts_by_scope[scope]`` 与 ``repair_attempts_total`` 减回
+      （口径恒为 committed + active reserved；voided 不再计数）；
+    * ``repair_attempts_by_cause`` 不动（派发原因审计照旧）；NO_PROGRESS
+      指纹与输入摘要**仅在确由本次被作废预留写下时清除**（该单从未消费，
+      留着会把退款后的重试立刻判成「无进展」）——见函数内注释；
+    * 幂等：重复 void / void committed / 找不到条目 → noop（防重复退款）；
+    * ``reason`` 必须在 VOID_REASONS 闭集内，未知原因抛 ValueError。
+    """
+    if reason not in VOID_REASONS:
+        raise ValueError(
+            "未知作废原因 %r（闭集: %s）" % (reason, " / ".join(VOID_REASONS)))
+    log = list(state.get("repair_attempt_log") or [])
+    idx = _log_entry_index(log, dispatch_id)
+    if idx < 0:
+        return {"action": "noop", "why": "no_log_entry", "scope": None, "patch": {}}
+    entry = log[idx]
+    if entry.get("status") != ATTEMPT_RESERVED or entry.get("voided"):
+        return {"action": "noop",
+                "why": f"status={entry.get('status')!r}",
+                "scope": str(entry.get("scope") or "") or None, "patch": {}}
+    log[idx] = {**entry, "status": ATTEMPT_VOIDED, "voided": True,
+                "void_reason": reason}
+    patch: Dict[str, Any] = {"repair_attempt_log": log}
+    scope = str(entry.get("scope") or "")
+    # NO_PROGRESS 指纹/摘要：**只清除由本次被作废的预留写下的那一份**。
+    # 该预留从未真正消费（误派 / 真空置 / 恢复丢单），把它的指纹留在案上
+    # 等于宣称「上次返修毫无进展」：退款腾出的额度会立刻被 plan_repair 的
+    # 无进展熔断吃掉（同 scope 同 digest 同指纹 → HALT「已修 0 次」），
+    # recover 的 retry_gate 于是永远用不出退款额度（死锁）。
+    # 比对指纹与输入摘要，避免误清「更新的、别的预留」写下的记录。
+    last_fp = dict(state.get("repair_last_fingerprint_by_scope") or {})
+    last_digest = dict(state.get("repair_last_digest_by_scope") or {})
+    entry_fp = str(entry.get("fingerprint") or "")
+    if scope and entry_fp and last_fp.get(scope) == entry_fp \
+            and last_digest.get(scope) == entry.get("input_digest"):
+        last_fp.pop(scope, None)
+        last_digest.pop(scope, None)
+        patch["repair_last_fingerprint_by_scope"] = last_fp
+        patch["repair_last_digest_by_scope"] = last_digest
+    if scope and normalize_cause(entry.get("cause")) in CHARGED_CAUSES:
+        by_scope = dict(state.get("repair_attempts_by_scope") or {})
+        cur = int(by_scope.get(scope) or 0) - 1
+        if cur > 0:
+            by_scope[scope] = cur
+        else:
+            by_scope.pop(scope, None)  # 退回 0 时维持“0 不入键”的旧约定
+        patch["repair_attempts_by_scope"] = by_scope
+        patch["repair_attempts_total"] = max(
+            0, int(state.get("repair_attempts_total") or 0) - 1)
+    return {"action": "voided", "why": reason, "scope": scope or None,
+            "fingerprint_cleared": bool(
+                "repair_last_fingerprint_by_scope" in patch),
+            "patch": patch}
+
+
 def plan_repair(state: Dict[str, Any], scope: str, reason: str, input_digest: Optional[str],
                 *, issues: Optional[List[Dict[str, Any]]] = None,
                 artifact: Optional[str] = None,
@@ -403,6 +552,11 @@ def plan_repair(state: Dict[str, Any], scope: str, reason: str, input_digest: Op
 
     ``patch`` 是须随派发单同一次 checkpoint 写入的全部持久字段（完整新 dict，
     不依赖 reducer）。HALT 不增加任何计数。
+
+    WP-9 事务化：SCHEDULE 即【预留】——计数照加并计入限额口径
+    （committed + active reserved，防刷单绕限）；调用方追加的 log 条目带
+    ``status="reserved"``，成功派发后由 ``commit_repair`` 钉死为 committed，
+    误派 / 真空置 / 恢复丢单由 ``void_repair`` 作废退款。
     """
     cause = normalize_cause(cause)
     charged = cause in CHARGED_CAUSES
@@ -431,6 +585,12 @@ def plan_repair(state: Dict[str, Any], scope: str, reason: str, input_digest: Op
         "last_artifact": {"path": artifact, "digest": input_digest},
         # attempt 来源：此前每次返修派发的 dispatch_id/指纹/输入摘要
         "attempts": [e for e in log if e.get("scope") == scope] or list(log[-6:]),
+        # WP-9：committed/voided 分解（旧条目无 status → 视同 committed）。
+        # 排障时可直接看出限额被多少“已提交 / 在途预留 / 已作废退款”单占用。
+        "attempt_states": {
+            "scope": _status_counts(log, scope),
+            "all": _status_counts(log),
+        },
     }
 
     if scope in last_fp and scope in last_digest \
@@ -479,12 +639,16 @@ def plan_repair(state: Dict[str, Any], scope: str, reason: str, input_digest: Op
 
 def attempt_log_entry(scope: str, attempt_no: int, total_no: int, dispatch_id: str,
                       fingerprint: str, input_digest: Optional[str], reason: str,
-                      cause: str = "content") -> Dict[str, Any]:
+                      cause: str = "content", status: str = ATTEMPT_RESERVED
+                      ) -> Dict[str, Any]:
     return {
         "scope": scope, "attempt": attempt_no, "total": total_no,
         "dispatch_id": dispatch_id, "fingerprint": fingerprint,
         "cause": normalize_cause(cause),
         "input_digest": input_digest, "reason": normalize_evidence(reason)[:300],
+        # WP-9：预留即记账（reserved）；提交 / 作废退款只改此状态字段，
+        # 条目永不物理删除（审计轨迹完整保留）。
+        "status": status,
     }
 
 

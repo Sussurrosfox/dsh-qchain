@@ -440,6 +440,32 @@ function escapeRe(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// 分层回退只在 maxMapChars > layeredMapChars 时存在空间（见 buildDispatchPrompt
+// 里的 mapCharLimit）。预算倒挂时告警一次，避免「回退明明写了却从不生效」的
+// 静默失效；按进程只喊一次，不刷屏、不阻断。
+let budgetInversionWarned = false;
+
+export function warnIfBudgetInverted(maxMapChars, warn) {
+  const limit = Number(maxMapChars);
+  if (budgetInversionWarned) return false;
+  if (!Number.isFinite(limit) || limit > DEFAULTS.layeredMapChars) return false;
+  budgetInversionWarned = true;
+  const message = `[dispatch_runtime] maxMapChars=${limit} ≤ layeredMapChars=`
+    + `${DEFAULTS.layeredMapChars}：分层档回退到硬顶的空间为零，映射表超过 `
+    + `${limit} 字符即直接报 MAP_TOO_LARGE（多切片合批会起不来单）。`
+    + `若要保留回退，请把 maxMapChars 调到 ${DEFAULTS.layeredMapChars} 以上。`;
+  const write = typeof warn === 'function'
+    ? warn
+    : (msg) => { try { console.warn(msg); } catch (_e) { /* 无 console 的宿主 */ } };
+  write(message);
+  return true;
+}
+
+//: 测试用：重置「只告警一次」的进程态。
+export function _resetBudgetInversionWarning() {
+  budgetInversionWarned = false;
+}
+
 export function selectMapRows(text, keys, { limit = DEFAULTS.maxMapChars, label = 'map',
   alwaysFilter = false } = {}) {
   const full = String(text || '');
@@ -546,6 +572,13 @@ export function buildDispatchPrompt(request, envIn) {
   const maxPromptChars = Number(ctxObj.max_prompt_chars || req.max_prompt_chars
     || envIn.maxPromptChars) || DEFAULTS.maxPromptChars;
   const maxMapChars = Number(envIn.maxMapChars) || DEFAULTS.maxMapChars;
+  // 预算倒挂守卫：分层回退（MAP_TOO_LARGE → maxMapChars）只在
+  // maxMapChars > layeredMapChars 时才有空间。若环境把 maxMapChars 调到
+  // ≤ layeredMapChars，下面 mapCharLimit 会被 min() 压成同一值、回退条件
+  // mapCharLimit >= maxMapChars 恒真，分层超限就退化成直接抛错（多切片
+  // 合批又起不来单），而 debug 日志里看不出是「配置把回退关死了」。
+  // 只告警不阻断：调用方可能确实要硬顶行为。
+  warnIfBudgetInverted(maxMapChars);
   // P2-1：提示词分层档位（per-request 覆盖 > config.yaml > 默认 layered）
   const rawProfile = String(
     ctxObj.prompt_profile || req.prompt_profile || envIn.promptProfile

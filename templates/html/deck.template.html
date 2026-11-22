@@ -104,6 +104,11 @@ body[data-version="student"] .qc-version-chip{background:#eff6ff; color:var(--qc
 .qc-card-meta .qc-tag{border:1px solid #99f6e4; background:var(--qc-teacher-bg); border-radius:6px; padding:0 8px; margin-left:6px}
 .qc-page-no{font-size:12px; color:var(--qc-ink-3)}
 .qc-card-title{font-size:23px; font-weight:700; margin:2px 0 12px; color:var(--qc-ink)}
+/* 二级小标题（切片内比节标题低一层的标题）：比节标题低一层，
+   比正文高一档；左粗边线 + 主色，黑白打印时退化为加深粗体横线。 */
+.qc-subhead{font-size:19px; font-weight:700; color:var(--qc-primary-dark);
+  margin:4px 0 12px; padding:2px 0 2px 10px;
+  border-left:4px solid var(--qc-primary); border-radius:2px}
 /* 窄屏/长内容的换行与收缩纪律（NAV-02）：
    flex/grid 子项默认 min-width:auto 会拒绝收缩到 min-content 以下，
    这是长串文本把整页撑宽的根因；overflow-wrap:anywhere 让不可断长串

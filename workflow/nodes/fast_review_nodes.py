@@ -283,44 +283,28 @@ def _review_results_from_disk(
 # 节点 1：分批规划
 # ---------------------------------------------------------------------------
 
-def node_t4_plan_combined_review(state: ShrinkCoursewareState) -> Dict[str, Any]:
-    """规划合并终审批次：R 个请求，每请求一次审读覆盖 1–2 节。
+def _build_combined_requests(
+    state: ShrinkCoursewareState,
+    self_dir: str,
+    batch_id: str,
+    cfg: Dict[str, Any],
+    *,
+    batches: List[List[str]],
+    qids_by_sec: Dict[str, List[str]],
+    section_digests: Dict[str, Any],
+    delivery: Dict[str, Any],
+    baseline: Dict[str, Any],
+    chapter_digest: Any,
+    fmt: str,
+    dry_run: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """构建合并终审派发单（原 node_t4_plan_combined_review 内联循环提取）。
 
-    输出 ``dispatch_plan``（磁盘视图 + ``requests_full``）与
-    ``stage="T4_COMBINED_REVIEW_PENDING"``；计划门禁不过一律 HALT——
-    绝不在覆盖不全/指纹缺失的计划上派发「看起来审过了」的批次。
+    WP-10 内容钉死：``dry_run=True`` 只构建派发单、不写盘，供
+    ``agent_evidence.pin_batch`` 以候选 batch_id 重建探针与既有批次逐请求
+    对账（审读 artifact 路径内嵌 batch_id，探针必须按候选批次号重建才能
+    得到可比的 input_digest）。
     """
-    self_dir = state.get("self_dir") or state.get("project_root", ".")
-    history = list(state.get("history", []))
-
-    expected = [str(s) for s in (state.get("expected_sections") or [])
-                if isinstance(s, str) and s]
-    if not expected:
-        history.append("T4 Combined Review: 缺少 expected_sections，无法规划审读批次")
-        return {
-            "stage": "HALTED",
-            "routing_action": "HALT",
-            "error_message": "合并终审缺少待审小节（expected_sections 为空）",
-            "history": history,
-        }
-
-    # 只审「本轮需要复审」的节：缺省 = 全部待审节（不静默跳过任何一节）。
-    pending = [str(s) for s in (state.get("combined_review_scopes") or [])
-               if isinstance(s, str) and s] or expected
-    pending = [s for s in expected if s in set(pending)] or expected
-
-    fmt = t4nodes._evidence_baseline(state, self_dir).get("output_format") or "both"
-    qids_by_sec = _expected_qids_by_scope(state, self_dir, pending)
-    baseline = t4nodes._evidence_baseline(state, self_dir)
-    chapter_digest = t4nodes._chapter_context_digest(self_dir, expected)
-    cfg = _load_dispatch_config(self_dir, str(state.get("run_scope") or "").strip())
-    batch_size = int(state.get("review_sections_per_batch")
-                     or DEFAULT_REVIEW_SECTIONS_PER_BATCH)
-    batches = split_review_batches(pending, batch_size)
-    batch_id = "bat-t4c-%s" % uuid.uuid4().hex[:8]
-
-    delivery = _format_artifacts(self_dir, fmt)
-    section_digests = review_projection.disk_section_digests(self_dir, pending)
     requests: List[Dict[str, Any]] = []
     review_batches: List[Dict[str, Any]] = []
     for index, scopes in enumerate(batches, start=1):
@@ -365,6 +349,9 @@ def node_t4_plan_combined_review(state: ShrinkCoursewareState) -> Dict[str, Any]
         req["request_ref"] = "%s/%s.json" % (REQUEST_DIR_REL, req["dispatch_id"])
         req["success_stage"] = "T4_COMBINED_REVIEW_PENDING"
         req["success_history"] = "合并终审批次 %s 已产出 %s" % (batch_id, artifact)
+        if dry_run:
+            requests.append(req)
+            continue
         write_request_file(self_dir, req)
         requests.append(req)
         review_batches.append({
@@ -374,7 +361,104 @@ def node_t4_plan_combined_review(state: ShrinkCoursewareState) -> Dict[str, Any]
             "artifact": artifact,
             "section_digests": dict(scope_digests),
         })
+    return requests, review_batches
 
+
+def _review_batches_from_requests(
+        requests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """从复用的盘上派发单重建 review_batches 投影（WP-10 钉死复用路径）。
+
+    请求顺序即原 enumerate 构建序（批次索引 request_ids 保留该顺序），
+    batch_index 按位置还原；artifact / scopes / 逐节摘要全部取自请求本体。
+    """
+    out: List[Dict[str, Any]] = []
+    for pos, req in enumerate(requests, start=1):
+        artifacts = list((req or {}).get("artifacts") or [])
+        out.append({
+            "batch_index": pos,
+            "scopes": list(req.get("review_scopes") or []),
+            "dispatch_id": str(req.get("dispatch_id") or ""),
+            "artifact": artifacts[0] if artifacts else None,
+            "section_digests": dict(req.get("scope_input_digests") or {}),
+        })
+    return out
+
+
+def node_t4_plan_combined_review(state: ShrinkCoursewareState) -> Dict[str, Any]:
+    """规划合并终审批次：R 个请求，每请求一次审读覆盖 1–2 节。
+
+    输出 ``dispatch_plan``（磁盘视图 + ``requests_full``）与
+    ``stage="T4_COMBINED_REVIEW_PENDING"``；计划门禁不过一律 HALT——
+    绝不在覆盖不全/指纹缺失的计划上派发「看起来审过了」的批次。
+    """
+    self_dir = state.get("self_dir") or state.get("project_root", ".")
+    history = list(state.get("history", []))
+
+    expected = [str(s) for s in (state.get("expected_sections") or [])
+                if isinstance(s, str) and s]
+    if not expected:
+        history.append("T4 Combined Review: 缺少 expected_sections，无法规划审读批次")
+        return {
+            "stage": "HALTED",
+            "routing_action": "HALT",
+            "error_message": "合并终审缺少待审小节（expected_sections 为空）",
+            "history": history,
+        }
+
+    # 只审「本轮需要复审」的节：缺省 = 全部待审节（不静默跳过任何一节）。
+    pending = [str(s) for s in (state.get("combined_review_scopes") or [])
+               if isinstance(s, str) and s] or expected
+    pending = [s for s in expected if s in set(pending)] or expected
+
+    fmt = t4nodes._evidence_baseline(state, self_dir).get("output_format") or "both"
+    qids_by_sec = _expected_qids_by_scope(state, self_dir, pending)
+    baseline = t4nodes._evidence_baseline(state, self_dir)
+    chapter_digest = t4nodes._chapter_context_digest(self_dir, expected)
+    cfg = _load_dispatch_config(self_dir, str(state.get("run_scope") or "").strip())
+    batch_size = int(state.get("review_sections_per_batch")
+                     or DEFAULT_REVIEW_SECTIONS_PER_BATCH)
+    batches = split_review_batches(pending, batch_size)
+    delivery = _format_artifacts(self_dir, fmt)
+    section_digests = review_projection.disk_section_digests(self_dir, pending)
+
+    def _probe(bid: str) -> List[Dict[str, Any]]:
+        return _build_combined_requests(
+            state, self_dir, bid, cfg, batches=batches, qids_by_sec=qids_by_sec,
+            section_digests=section_digests, delivery=delivery, baseline=baseline,
+            chapter_digest=chapter_digest, fmt=fmt, dry_run=True)[0]
+
+    # WP-10 内容钉死：合并审读批重建前先探既有未派发批次，内容签名一致 →
+    # 复用既有 batch_id 与盘上派发单；签名不一致 → pin 为 None 照旧重建。
+    pin = agent_evidence.pin_batch(
+        self_dir,
+        stage="T4_COMBINED_REVIEW",
+        run_id=str(state.get("run_id") or ""),
+        probe_build=_probe,
+    )
+    if pin is not None:
+        batch_id = str(pin["batch_id"])
+        requests = list(pin["requests"])
+        review_batches = _review_batches_from_requests(requests)
+        history.append(
+            "T4 Combined Review: 审读批内容未变，钉死复用既有批次 %s（%d 份"
+            "派发单沿用盘上文件，不重建）" % (batch_id, len(requests)))
+        if pin.get("refreshed"):
+            history.append(
+                "T4 Combined Review: 钉死复用按证据台账刷新 %d 份派发单 status"
+                % len(pin["refreshed"]))
+        if pin.get("superseded"):
+            history.append(
+                "T4 Combined Review: 同内容历史批次 %s 已标记取代"
+                % ",".join(pin["superseded"]))
+    else:
+        batch_id = "bat-t4c-%s" % uuid.uuid4().hex[:8]
+        requests, review_batches = _build_combined_requests(
+            state, self_dir, batch_id, cfg, batches=batches,
+            qids_by_sec=qids_by_sec, section_digests=section_digests,
+            delivery=delivery, baseline=baseline, chapter_digest=chapter_digest,
+            fmt=fmt)
+    # WP-10 钉死复用/重建共用：派发单由 _build_combined_requests 或 pin_batch
+    # 供给（见上方），此处不再内联构建。
     plan_disk: Dict[str, Any] = {
         "batch_id": batch_id,
         "stage": STAGE_COMBINED_REVIEW,
@@ -436,7 +520,11 @@ def node_t4_plan_combined_review(state: ShrinkCoursewareState) -> Dict[str, Any]
             required_scope_count=len(pending),
             dispatch_contract_version=1,
             extra={"review_batches": review_batches,
-                   "review_sections_per_batch": batch_size},
+                   "review_sections_per_batch": batch_size,
+                   # WP-10：计划重写后同步刷新索引 plan_digest；内容签名留档
+                   # 供排障与审计（钉死候选扫描按请求文件实质字段重算签名）。
+                   "content_signature": agent_evidence.batch_content_signature(
+                       requests)},
         )
     except ValueError as exc:            # pragma: no cover - 防御性
         history.append("T4 Combined Review: 批次索引落盘失败（%s）" % exc)
@@ -494,7 +582,12 @@ def node_t4_dispatch_combined_review(state: ShrinkCoursewareState) -> Dict[str, 
     cfg = plan.get("dispatch_config") or _load_dispatch_config(self_dir)
     pool = _get_pool(batch_id, cfg["max_concurrency"], cfg["timeout_seconds"],
                      cfg["max_retries"])
-    for req in requests:
+    pending, skipped = agent_evidence.split_pending_requests(self_dir, requests)
+    if skipped:
+        history.append(
+            "T4 Combined Review: 跳过 %d 个已完成审读单（证据在案）：%s"
+            % (len(skipped), ", ".join(skipped)))
+    for req in pending:
         pool.submit(req)
     stats = pool.stats()
     deferred = int(stats.get("deferred", 0) or 0)
