@@ -45,7 +45,6 @@ Phase 0 冻结执行契约时，未显式配置的键取 `EXECUTION_DEFAULTS`（
 |---|---|---|---|
 | `pedagogy_policy` | `strict` | `advisory` | 教学法偏好（难度梯度、问题密度等）只给建议，不阻断 |
 | `budget_policy` | `strict` | `advisory` | 课时预算/时长估算只报告，不阻断 |
-| `require_classroom_plan` | `true` | `false` | 不强制先生成 `classroom-plan.md` |
 | `writer_batch_max_sections` | `1` | `2` | 一次作者派发最多写几个**相邻**节 |
 | `writer_batch_max_source_chars` | 不限 | `16000` | 单批原料字符上限，超限自动拆批 |
 | `agent_prompt_max_chars` | 不限 | `32000` | 单次派发 prompt 上限，超限显式报错而不是静默截断 |

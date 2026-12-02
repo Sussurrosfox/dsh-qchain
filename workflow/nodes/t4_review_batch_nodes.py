@@ -48,6 +48,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from langgraph.types import interrupt
 
+from ..review_capability import resolve_reviewer_capability
 from ..state import ShrinkCoursewareState
 from ..adapters.script_runner import ScriptRunner
 from .agent_nodes import (
@@ -73,6 +74,7 @@ from .section_batch_nodes import (
     _shrink_output,
     _verify_requests_from_disk,
     _write_json_atomic,
+    dependency_map_rel,
     dispatch_run_rel,
     render_pipeline_digest,
     template_semantic_digest,
@@ -119,7 +121,17 @@ _EMPTY_STAGE_RECORD = "（本批次未产生可解析的切片验收记录）"
 #: 本版起 T4 验收一律新鲜派发（双 scope 各自落证），旧 1.2 记录一律失效重审。
 #: 1.1（任务16/C7）：复用条件新增 macro_semantic_digest 绑定——宏/模板语义
 #: 变化后旧内容审读不再代表本轮产物，必须重审；1.0 记录因此一律失效。
-REVIEW_RULE_VERSION = "1.3"
+#: 1.4（2026-12-02）：渲染冒烟 DoD 改为**视觉能力优先**——审查方能读图就自己
+#: read_image 逐张判定（machine-check.json 佐证），真人复核降级为「读图真报
+#: does not declare image input」时的最后手段，派发单条款随之三态化。验收口径
+#: 变了 ⇒ 旧 1.3 记录一律失效重审。
+REVIEW_RULE_VERSION = "1.4"
+
+#: 冒烟证据相对路径（与 human_review_nodes / scripts/render_smoke.py 一致）
+SMOKE_DIR_REL = ".pd/review/smoke"
+SMOKE_HUMAN_REVIEW_REL = SMOKE_DIR_REL + "/human-review.json"
+SMOKE_MACHINE_CHECK_REL = SMOKE_DIR_REL + "/machine-check.json"
+SMOKE_MANIFEST_REL = SMOKE_DIR_REL + "/smoke-manifest.json"
 
 #: 跨节引用指纹正则（章节级上下文变更检测：某节引用其他节的文本变化）
 _RE_SEC_REF = re.compile(r"sec[0-9]+[a-z]?")
@@ -266,7 +278,11 @@ def _chapter_context_digest(
     集合变化，都会改变其他节的验收语境（q_audit §12.5）。
     """
     parts: List[str] = []
-    for rel in (os.path.join(".pd", "dependency-map.md"), "main.tex"):
+    # A33：依赖表实际位置由 section_batch_nodes.dependency_map_rel 统一决定
+    # （根目录 dependency-map.md 优先，.pd/ 老位置兜底）。此前这里硬写
+    # ".pd/dependency-map.md"，现网工程全部读不到 ⇒ 摘要里恒为 ":missing"，
+    # 依赖图变化不会让 chapter-review 失效（跨节验收语境其实已经变了）。
+    for rel in (dependency_map_rel(self_dir), "main.tex"):
         path = os.path.join(self_dir, rel)
         try:
             with open(path, "rb") as f:
@@ -930,6 +946,78 @@ def _archived_history(state: ShrinkCoursewareState) -> List[Dict[str, Any]]:
     return dispatch_history
 
 
+def _smoke_review_clause(capability: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """冒烟复核条款 → (instruction 追加串, context 追加键)。
+
+    纯确定性文本（无时间戳/无随机）：派发单指纹（agent_evidence 的
+    instruction/context 钉死）必须可复算，否则一次无害 replan 就换签名。
+
+    三态口径（2026-12-02 用户投诉修复：有视觉能力不该再要人工看图）：
+      · True  —— 验收方自身能读图：命令它自己 read_image 逐张判定并写明所见，
+                 machine-check.json 只作佐证，禁止甩给真人；
+      · None  —— 能力未知：图像优先，工具真报 does not declare image input
+                 才退回 human-review.json + machine-check.json 双通道；
+      · False —— 路由确定无图像输入：旧条款逐字节不变（真人兜底）。
+    """
+    capable = (capability or {}).get("capable")
+    if capable is True:
+        return (
+            " 冒烟截图复核 DoD：**你自身具备图像输入能力**（read_image 工具，"
+            "参数 file_path，支持 PNG/JPEG/WebP/GIF）——请自己逐张打开 "
+            + SMOKE_DIR_REL + "/ 下的冒烟 PNG（清单见 "
+            + SMOKE_MANIFEST_REL + "），亲自判定 ①缺字形 ②整段空白 ③宏泄漏 "
+            "④乱码，并在验收记录里按图写明你**实际看到**的内容（每张一句结论 + "
+            "依据，禁止只写「看起来没问题」）；" + SMOKE_MACHINE_CHECK_REL
+            + "（确定性像素指标）作为佐证交叉核对，冲突时以你亲眼所见为准。"
+            "有版面问题就判 REVISE 并指名页面；严禁以「本路由无图像输入」判 "
+            "NEEDS_EVIDENCE，也不得要求真人代看——那是本条款要消除的旧行为。",
+            {
+                "smoke_evidence_channel": "vision-self-review",
+                "smoke_review_mode": "vision-machine-self-review",
+                "smoke_png_dir_rel": SMOKE_DIR_REL,
+                "smoke_machine_check_rel": SMOKE_MACHINE_CHECK_REL,
+                "smoke_manifest_rel": SMOKE_MANIFEST_REL,
+                "reviewer_vision_capable": True,
+                "reviewer_vision_source": str(
+                    (capability or {}).get("source") or "unknown"),
+            },
+        )
+    if capable is None:
+        return (
+            " 冒烟截图复核 DoD（图像输入优先）：先用 read_image 工具（参数 "
+            "file_path）逐张打开 " + SMOKE_DIR_REL + "/ 下的冒烟 PNG（清单见 "
+            + SMOKE_MANIFEST_REL + "），亲自判定 ①缺字形 ②整段空白 ③宏泄漏 "
+            "④乱码，并在验收记录里按图写明实际看到的内容；"
+            + SMOKE_MACHINE_CHECK_REL + "（确定性像素指标）作佐证交叉核对。"
+            "仅当该工具明确报 does not declare image input（本路由确实无图像"
+            "输入）时，才退回双通道证据：" + SMOKE_HUMAN_REVIEW_REL
+            + "（真人逐张记录，Agent 不得代填）+ " + SMOKE_MACHINE_CHECK_REL
+            + "（确定性像素分析），两件齐备即视为满足 DoD，勿因无图像输入判 "
+            "NEEDS_EVIDENCE。",
+            {
+                "smoke_evidence_channel": "vision-first-with-fallback",
+                "smoke_review_mode": "vision-first-fallback-dual-channel",
+                "smoke_png_dir_rel": SMOKE_DIR_REL,
+                "smoke_machine_check_rel": SMOKE_MACHINE_CHECK_REL,
+                "smoke_human_review_rel": SMOKE_HUMAN_REVIEW_REL,
+                "smoke_manifest_rel": SMOKE_MANIFEST_REL,
+            },
+        )
+    # capable is False：路由确定无图像输入 → 旧条款逐字节不变。
+    return (
+        " 冒烟截图目视复核 DoD：本路由无图像输入，按 "
+        + SMOKE_HUMAN_REVIEW_REL + "（真人逐张记录，Agent 不得"
+        "代填）+ " + SMOKE_MACHINE_CHECK_REL + "（确定性像素分析）"
+        "双通道判定；两件齐备即可满足 DoD，勿因无图像输入判 "
+        "NEEDS_EVIDENCE。",
+        {
+            "smoke_evidence_channel": "human-evidence-path",
+            "smoke_human_review_rel": SMOKE_HUMAN_REVIEW_REL,
+            "smoke_machine_check_rel": SMOKE_MACHINE_CHECK_REL,
+        },
+    )
+
+
 def _build_t4_requests(
     state: ShrinkCoursewareState,
     self_dir: str,
@@ -949,11 +1037,14 @@ def _build_t4_requests(
     input_digest 载荷亦不含 batch_id → 探针摘要稳定可比。False → 原重建
     路径（写盘 + 逐 sec history 行），循环体与钉死改造前逐字节同源。
     """
-    # WP-11 能力预检（Wave-3 Agent F 草案，Lead 应用）：T4 模型路由未声明
-    # vision/image_input → 验收子 Agent 无法读冒烟截图。此时给每张派发单
-    # 烘焙 human-evidence-path 双通道条款，避免无视觉模型一律 NEEDS_EVIDENCE。
-    _t4_route = ((cfg.get("model_map") or {}).get("T4") or {})
-    vision_capable = bool(_t4_route.get("vision") or _t4_route.get("image_input"))
+    # WP-11 能力预检（2026-12-02 重做）：判定审查方能否读冒烟截图。旧实现只读
+    # config.yaml 的 model_map.T4.vision|image_input，而模板里那段整段是注释掉
+    # 的 ⇒ 永远 False ⇒ 每张派发单都被烘焙「本路由无图像输入」条款，最终落到
+    # 人肉逐张看 PNG（用户投诉原话）。现在按证据解析（config 显式声明 >
+    # 宿主 .pd/host-capabilities.json > 保守模型族启发式 > 未知），能力未知时
+    # 令验收方「先自己读图」，读图真不可用才退真人双通道。
+    smoke_capability = resolve_reviewer_capability(self_dir, cfg=cfg, state=state)
+    smoke_clause, smoke_context = _smoke_review_clause(smoke_capability)
     requests: List[Dict[str, Any]] = []
     build_lines: List[str] = []
     for sec in batch:
@@ -979,12 +1070,7 @@ def _build_t4_requests(
                 f"source_id、输出位置、动作（PRESERVE/EXPLAIN/BRIDGE/EXTEND）、"
                 f"是否改变命题、是否新增对象与结论；无 source 锚点或 faithful "
                 f"模式未批准 EXTEND 一律判 REVISE。"
-                + ("" if vision_capable else
-                   " 冒烟截图目视复核 DoD：本路由无图像输入，按 "
-                   ".pd/review/smoke/human-review.json（真人逐张记录，Agent 不得"
-                   "代填）+ .pd/review/smoke/machine-check.json（确定性像素分析）"
-                   "双通道判定；两件齐备即可满足 DoD，勿因无图像输入判 "
-                   "NEEDS_EVIDENCE。")
+                + smoke_clause
             ),
             command=(
                 "只读复核（禁止执行 deliver.py）：阅读冻结产物，将结论与 context 中的 "
@@ -1013,13 +1099,9 @@ def _build_t4_requests(
             max_retries=cfg["max_retries"],
             retry_class="transient",
         )
-        if not vision_capable:
-            # WP-11 能力预检：无视觉路由 → 上下文显式给出双通道证据路径
-            # （acceptance DoD 的 human-evidence-path 兜底，见 prompts/
-            # acceptance_prompt.md L88/L136）。
-            req["context"]["smoke_evidence_channel"] = "human-evidence-path"
-            req["context"]["smoke_human_review_rel"] = ".pd/review/smoke/human-review.json"
-            req["context"]["smoke_machine_check_rel"] = ".pd/review/smoke/machine-check.json"
+        if smoke_context:
+            # 冒烟复核证据通道（2026-12-02：三态口径见 _smoke_review_clause）
+            req["context"].update(smoke_context)
         # T4 验收记录是本批次出具的独立审计产物，before 置空确保重推导与对账不误判为 no_change
         req["before"] = {art: None for art in req.get("artifacts", [])}
         req["request_ref"] = f"{REQUEST_DIR_REL}/{req['dispatch_id']}.json"
@@ -1060,10 +1142,13 @@ def node_t4_plan_review(state: ShrinkCoursewareState) -> Dict[str, Any]:
     expected_total_qids = _expected_total_qids(state, self_dir, qids_by_sec)
 
     cfg = _load_dispatch_config(self_dir, str(state.get("run_scope") or "").strip())
-    # WP-11 能力预检：T4 模型路由是否声明视觉输入（随规划 patch 落盘审计）。
-    _t4_route = ((cfg.get("model_map") or {}).get("T4") or {})
-    reviewer_vision_capable = bool(
-        _t4_route.get("vision") or _t4_route.get("image_input"))
+    # WP-11 能力预检（2026-12-02 按证据解析，与 _build_t4_requests 同一解析器）：
+    # T4 审查方是否具备图像输入能力（config 显式 > 宿主能力记录 > 模型族 > 未知）。
+    # 未知（None）时 reviewer_vision_capable 记 False，但另附来源与三态标记——
+    # 「未知」绝不能写成「已确认无视觉」，那正是旧 bug 的形状。
+    reviewer_capability = resolve_reviewer_capability(
+        self_dir, cfg=cfg, state=state)
+    reviewer_vision_capable = reviewer_capability.get("capable") is True
     # 任务6：scope 级复用——内容未变且旧结论 PASS 的节不重复派发
     # （local-review 只收 changed scopes）；章节级上下文（依赖图/编号拓扑/
     # main.tex 装配/跨节引用）变更时全部升级 chapter-review。
@@ -1277,8 +1362,12 @@ def node_t4_plan_review(state: ShrinkCoursewareState) -> Dict[str, Any]:
         "pending_dispatch": None,
         "stage": "T4_REVIEW_PENDING",
         "routing_action": "PROCEED",
-        # WP-11：验收子 Agent 视觉能力备案（False 时派发单已烘焙双通道条款）
+        # WP-11：验收子 Agent 视觉能力备案（2026-12-02 起按证据解析；
+        # 能力未知时派发单已烘焙「图像优先 + 读图真不可用才退真人」条款）
         "reviewer_vision_capable": reviewer_vision_capable,
+        "reviewer_vision_source": str(reviewer_capability.get("source") or "unknown"),
+        "reviewer_vision_provider": reviewer_capability.get("provider"),
+        "reviewer_vision_model": reviewer_capability.get("model"),
         "dispatch_metrics": {
             "submitted": len(batch),
             "completed": 0,

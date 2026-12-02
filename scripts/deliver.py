@@ -79,7 +79,7 @@ CHECKS = [
     ("check_provenance.py", "check_provenance.json"),
 ]
 ALL_CHECK_REPORTS = [e[1] for e in PRE_CHECKS] + [e[1] for e in CHECKS]
-# 教学语义、对话层规范、来源忠实性与预算教案完备性门禁同样是一票否决项；
+# 教学语义、对话层规范、来源忠实性与预算门禁同样是一票否决项；
 # §6 语义审读门禁（Writer→Checker→Gate）一票否决：缺审读记录/摘要过期/
 # 存在 blocking issue 的小节不得交付；
 # §7 scope_gate 与 provenance_gate 一票否决：范围/预算漂移或血缘链断裂
@@ -469,9 +469,6 @@ def build_deliverables(pdir, fmt="both"):
         if os.path.isfile(os.path.join(pdir, "teacher.pdf")):
             items.append({"file": "teacher.pdf", "audience": "teacher",
                           "description": "教师备课参考案（含完整解答与设计意图）"})
-    if os.path.isfile(os.path.join(pdir, "classroom-plan.md")):
-        items.append({"file": "classroom-plan.md", "audience": "teacher",
-                      "description": "翻转课堂教师讲解方案与卡点回收表"})
     if fmt in ("html", "both"):
         if os.path.isfile(os.path.join(pdir, "student.html")):
             items.append({"file": "student.html", "audience": "student",
@@ -722,7 +719,7 @@ def prepare_staging(pdir, manifest, fmt="both", html_smoke=None,
                 if os.path.exists(src):
                     shutil.copy2(src, os.path.join(staging, name))
 
-        for doc in ("classroom-plan.md", "error-log.md"):
+        for doc in ("error-log.md",):
             src = os.path.join(pdir, doc)
             if os.path.exists(src):
                 shutil.copy2(src, os.path.join(staging, doc))

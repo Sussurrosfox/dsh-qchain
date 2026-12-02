@@ -385,7 +385,12 @@ class ROUTE_WP11_StateDeclarations(unittest.TestCase):
         hints = typing.get_type_hints(wf_state.ShrinkCoursewareState)
         for key in ("smoke_human_review_passed", "smoke_human_review_skipped",
                     "human_review", "human_review_path", "human_review_halt",
-                    "dialogue_hooks", "reviewer_vision_capable"):
+                    "dialogue_hooks", "reviewer_vision_capable",
+                    # 2026-12-02 视觉能力优先：机器复核放行与可修复断点
+                    "smoke_machine_review_passed", "smoke_machine_check_path",
+                    "machine_review", "machine_review_halt",
+                    "reviewer_vision_source", "reviewer_vision_provider",
+                    "reviewer_vision_model"):
             self.assertIn(key, hints, "state 键未声明：%s" % key)
 
 

@@ -162,6 +162,50 @@ class RecoveryTest(unittest.TestCase):
             self._recover(action="abandon_dispatch", dispatch_id="dsp-OTHER")
         self.assertIn("拒绝撤销别的单", str(ctx.exception))
 
+    # -- REC-05c：悬空返修单期间撤单（A29，2026-11-27 事故）---------------
+    # 事故现场：repair_section 落盘后 stage=REPAIR_LOOP（返修单还没执行），
+    # 判明这张单是门禁假阳性产物后，recover 一律要求 stage==HALTED → 唯一出路
+    # 是「先 resume 让子 Agent 白跑一次，撞 no-change 熔断，再 retry_gate」，
+    # CA_11.2 里连撞两次，每次白烧 5-10 分钟。REPAIR_LOOP 现开放丢弃类动作。
+    def test_abandon_dispatch_allowed_while_pending_repair(self):
+        self._seed({"stage": "REPAIR_LOOP", "routing_action": "PROCEED",
+                    "error_message": None,
+                    "repair_target": "sec2",
+                    "pending_dispatch": {"dispatch_id": "dsp-pend",
+                                         "stage": "REPAIR",
+                                         "artifacts": ["sec2.tex"],
+                                         "scope": "sec2"}})
+        led = self._recover(action="abandon_dispatch", dispatch_id="dsp-pend",
+                            reason="provenance 假阳性：手工编辑登记过期，非内容问题")
+        self.assertTrue(led["applied"])
+        self.assertTrue(led["reopened_from_pending"])
+        self.assertFalse(led["reopened_from_terminal"])
+        self.assertEqual(led["dropped_dispatch_id"], "dsp-pend")
+        # 台账记续跑点（audit：撤单前后图停在哪），此处由 seed 的 as_node 决定
+        self.assertTrue(led["before_next"])
+        st = self._state()
+        self.assertIsNone(st.get("pending_dispatch"))
+        self.assertEqual(st.get("stage"), "T3_CHECKS_PENDING")
+
+    def test_pending_repair_still_refuses_non_discard_actions(self):
+        self._seed({"stage": "REPAIR_LOOP", "routing_action": "PROCEED",
+                    "error_message": None,
+                    "pending_dispatch": {"dispatch_id": "dsp-pend"}})
+        # relax_budget / retry_gate 在 REPAIR_LOOP 没有语义（预算耗尽必然先
+        # HALT，retry_gate 会静默吞掉挂起单）→ 必须仍然拒绝。
+        for bad in ({"action": "retry_gate"}, {"action": "relax_budget",
+                                              "budgets": {"per_scope": 9}}):
+            with self.assertRaises(rec.RecoveryError) as ctx:
+                self._recover(**bad)
+            self.assertIn("不是 HALTED", str(ctx.exception))
+        self.assertEqual(self._state()["stage"], "REPAIR_LOOP")
+
+    def test_abandon_dispatch_reports_before_next(self):
+        led = self._recover(action="abandon_dispatch", dispatch_id="dsp-x",
+                            reason="审计字段")
+        self.assertIsInstance(led["before_next"], list)
+        self.assertEqual(led["dropped_dispatch_id"], "dsp-x")
+
     # -- REC-06 ----------------------------------------------------------
     def test_relax_budget_only_raises_limits(self):
         led = self._recover(action="relax_budget", budgets={"per_scope": 8,

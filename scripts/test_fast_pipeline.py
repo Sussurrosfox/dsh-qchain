@@ -478,9 +478,7 @@ class GRAPH01_T3GatePhases(unittest.TestCase):
         self.d = self.tmp.name
         _reset_fakes()
         for mod, attr, val in ((bn, "GateRunner", _FakeGateRunner),
-                               (bn, "ScriptRunner", _FakeRunner),
-                               (bn, "_pregenerate_classroom_plan",
-                                lambda *a, **k: None)):
+                               (bn, "ScriptRunner", _FakeRunner)):
             p = mock.patch.object(mod, attr, val)
             p.start()
             self.addCleanup(p.stop)
@@ -731,9 +729,7 @@ class GRAPH02_EndToEndWiring(unittest.TestCase):
         _reset_fakes()
         for mod, attr, val in ((bn, "GateRunner", _FakeGateRunner),
                                (bn, "ScriptRunner", _FakeRunner),
-                               (sn, "ScriptRunner", _FakeRunner),
-                               (bn, "_pregenerate_classroom_plan",
-                                lambda *a, **k: None)):
+                               (sn, "ScriptRunner", _FakeRunner)):
             p = mock.patch.object(mod, attr, val)
             p.start()
             self.addCleanup(p.stop)

@@ -30,6 +30,8 @@ NEW_KEYS = {
     "execution_profile": ("enum", ("legacy", "faithful_fast")),
     "pedagogy_policy": ("enum", ("advisory", "strict")),
     "budget_policy": ("enum", ("advisory", "strict")),
+    # DEPRECATED（3.5.0）：课堂教案组件已删除，本键仍留在白名单里（旧工程
+    # 的 config.yaml 写着它），但不再进入执行契约。
     "require_classroom_plan": ("bool", None),
     "writer_batch_max_sections": ("int", None),
     "writer_batch_max_source_chars": ("int", None),
@@ -97,14 +99,20 @@ class T01ConfigWhitelist(unittest.TestCase):
 
     def test_t06_string_false_is_not_truthy(self):
         # bool('false') is True —— 错误实现；必须按字符串规范化后显式比较
-        resolved = execution_policy.resolve_execution_config(
-            {"require_classroom_plan": "false"})
-        self.assertIs(resolved["require_classroom_plan"], False)
-        self.assertEqual(gen_config.validate(
-            {"require_classroom_plan": "false"}), [])
+        self.assertIs(execution_policy.normalize_bool("false", "x"), False)
         self.assertIs(execution_policy.normalize_bool("TRUE", "x"), True)
         with self.assertRaises(execution_policy.ExecutionPolicyError):
-            execution_policy.normalize_bool("nope", "require_classroom_plan")
+            execution_policy.normalize_bool("nope", "x")
+        # 3.5.0：课堂教案组件删除后 require_classroom_plan 仍被 gen_config 接受
+        # （旧工程的 config.yaml 里写着它），但不再进入执行契约、不再是 bool 执行键。
+        self.assertEqual(gen_config.validate(
+            {"require_classroom_plan": "false"}), [])
+        self.assertNotIn(
+            "require_classroom_plan",
+            execution_policy.resolve_execution_config(
+                {"require_classroom_plan": "false"}))
+        self.assertNotIn("require_classroom_plan",
+                         execution_policy.EXECUTION_BOOL_KEYS)
 
     def test_t07_non_positive_int_rejected(self):
         for bad in ("0", "-3", "abc", 0, -1):
@@ -125,7 +133,7 @@ class T01ConfigWhitelist(unittest.TestCase):
             class_tex = f.read()
         forbidden_macros = [
             "pdExecutionProfile", "pdPedagogyPolicy", "pdBudgetPolicy",
-            "pdRequireClassroomPlan", "pdWriterBatchMaxSections",
+            "pdWriterBatchMaxSections",
             "pdWriterBatchMaxSourceChars", "pdAgentPromptMaxChars",
             "pdRepairMaxPerScope", "pdRepairMaxTotal",
         ]
@@ -151,7 +159,6 @@ class T02DefaultMatrix(unittest.TestCase):
         self.assertEqual(execution_policy.EXECUTION_DEFAULTS, {
             "pedagogy_policy": "advisory",
             "budget_policy": "advisory",
-            "require_classroom_plan": False,
             "writer_batch_max_sections": 2,
             "writer_batch_max_source_chars": 16000,
             "agent_prompt_max_chars": 32000,
@@ -165,7 +172,7 @@ class T02DefaultMatrix(unittest.TestCase):
         legacy = execution_policy.LEGACY_EXECUTION_DEFAULTS
         self.assertEqual(legacy["pedagogy_policy"], "strict")
         self.assertEqual(legacy["budget_policy"], "strict")
-        self.assertIs(legacy["require_classroom_plan"], True)
+        self.assertNotIn("require_classroom_plan", legacy)
         self.assertEqual(legacy["writer_batch_max_sections"], 1)
         self.assertEqual(legacy["repair_max_per_scope"], 3)
         self.assertIsNone(legacy["repair_max_total"])

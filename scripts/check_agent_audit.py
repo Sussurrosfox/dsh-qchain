@@ -380,23 +380,6 @@ def audit_agent_evidence(workdir, allow_unattested=None):
     # 盘面当前产物已被哪些 status=ok 证据认证：rel -> set of dispatch_ids where ev sha matches disk sha
     edges = load_shuffle_transitions(self_dir)
 
-    def _is_classroom_plan_valid(abs_path):
-        if not os.path.isfile(abs_path):
-            return False
-        try:
-            with open(abs_path, "r", encoding="utf-8-sig", errors="replace") as f:
-                content = f.read()
-            import re
-            m = re.search(r"<!--\s*generated-by:\s*gen_classroom_plan\s+v\d+\s+digest=([0-9a-fA-F]+)\s*-->\n?", content)
-            if not m:
-                return False
-            recorded = m.group(1).lower()
-            body = content[:m.start()] + content[m.end():]
-            actual = hashlib.sha256(body.replace("\r\n", "\n").encode("utf-8")).hexdigest().lower()
-            return recorded == actual
-        except Exception:
-            return False
-
     def _acceptance_stripped_match(ev_sha, abs_path):
         if not os.path.isfile(abs_path):
             return False
@@ -438,10 +421,6 @@ def audit_agent_evidence(workdir, allow_unattested=None):
         if norm_rel.startswith(".pd/acceptance/") and norm_rel.endswith(".json"):
             abs_p = os.path.join(self_dir, rel)
             if _acceptance_stripped_match(ev_sha, abs_p):
-                return True
-        if norm_rel == "classroom-plan.md":
-            abs_p = os.path.join(self_dir, rel)
-            if _is_classroom_plan_valid(abs_p):
                 return True
         return False
 

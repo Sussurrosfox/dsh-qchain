@@ -225,11 +225,8 @@ CODE_ROUTES: Dict[str, Route] = {
     # warning 级：重复登记只提醒，不阻断
     "PROV_MANUAL_EDIT_DUPLICATE": Route(
         "provenance_manual", "human", ".pd/manual-edits.json"),
-    # --- 卡 07：check_budget 精确问题码 + 产物。课堂计划缺失/占位 → 确定性生成
-    # （gen_classroom_plan.py，不派作者）；学生 PDF 页数超标 → 版式问题，人工，
-    # 绝不回头改课堂计划 ---
-    "CLASSROOM_PLAN_MISSING": Route("classroom_plan", "deterministic", "classroom-plan.md"),
-    "CLASSROOM_PLAN_INVALID": Route("classroom_plan", "deterministic", "classroom-plan.md"),
+    # --- 卡 07：check_budget 精确问题码 + 产物。学生 PDF 页数超标 → 版式问题，
+    # 人工，绝不回头改正文章节 ---
     "STUDENT_PDF_PAGE_OVERFLOW": Route("pdf_page_overflow", "human", "pdf-layout",
                                        strict_blocks=True),
     # coverage-map 的 carrier_qid 留空 → 无法判定任务数，补覆盖表而非改切片
@@ -261,7 +258,7 @@ CATEGORY_ROUTES: Dict[str, Route] = {
     "config": Route("config", "human", "config.yaml"),
     "coverage": Route("budget_coverage", "agent", _COV),
     "section": Route("budget_section", "agent", SECTION),
-    # 卡 07：不再有 "artifact" → classroom-plan.md 的“按类别猜文件”；
+    # 卡 07：不再有 "artifact" → 具体交付文件的“按类别猜文件”；
     # artifact 类问题必须靠 code / artifact 名 / 精确消息定位真正目标，
     # 定位不到 → unknown_target（见 _lookup_route）。
 }
@@ -368,10 +365,8 @@ _PAGE_RE = re.compile(r"页数|超出.{0,6}页|超过.{0,6}页|溢出.{0,6}页|p
 _PDF_PAGE_ROUTE = Route("pdf_page_overflow", "human", "pdf-layout", strict_blocks=True)
 _LIMIT_ROUTE = Route("limit_advisory", "human", None, strict_blocks=True)
 _UNCLASSIFIED = Route("unclassified", "human", "unclassified")
-_PLAN_ROUTE = Route("classroom_plan", "deterministic", "classroom-plan.md")
 #: artifact 类问题定位不到真正产物 → 停机并如实报告 unknown_target
 _UNKNOWN_TARGET = Route("unknown_target", "human", "unknown_target")
-_PLAN_MSG_RE = re.compile(r"classroom-plan\.md|课堂计划|教师讲解方案")
 
 _SEC_FILE_RE = re.compile(r"\b(sec[0-9A-Za-z]+)\.tex\b")
 _SEC_ID_RE = re.compile(r"^(sec[0-9A-Za-z]+)(?:[-_.#].*)?$")
@@ -443,8 +438,6 @@ def _lookup_route(code: str, category: str, gate: str, message: str,
     if gate == "check_budget":
         # 卡 07：按“产物名 / 精确消息”分流 artifact 类问题，而非按 category 猜文件
         art_l = artifact.replace("\\", "/").lower()
-        if art_l.endswith("classroom-plan.md"):
-            return _PLAN_ROUTE
         if art_l.endswith("student.pdf"):
             return _PDF_PAGE_ROUTE
     if not code and category not in INFRA_CATEGORIES:
@@ -458,8 +451,6 @@ def _lookup_route(code: str, category: str, gate: str, message: str,
     if gate == "check_budget":
         if severity != "error" and _LIMIT_RE.search(message):
             return _LIMIT_ROUTE
-        if _PLAN_MSG_RE.search(message):
-            return _PLAN_ROUTE
         if report_category in CATEGORY_ROUTES:
             return CATEGORY_ROUTES[report_category]
         if severity == "error" and (report_category == "artifact"
@@ -472,6 +463,46 @@ def _lookup_route(code: str, category: str, gate: str, message: str,
     if gate in GATE_ERROR_ROUTES:
         return GATE_ERROR_ROUTES[gate]
     return _UNCLASSIFIED
+
+
+def _issue_message(raw_d: Dict[str, Any]) -> str:
+    """原始条目里的人类可读陈述（A32）。
+
+    历史实现只认 ``message`` / ``detail`` 两个键，于是**验收记录**这一类条目
+    （字段是 ``id/qid/part/code/evidence/status/resolution/verified_digest``
+    + ``claim`` + ``line``，压根没有 ``message``）在 C2 化之后 message 恒为空：
+    派发单里只剩一行 ``[CODE] qid=… ``，子 Agent 完全不知道要改什么，运行期
+    只能由主 Agent 手工重写指令（CA.11.2 事故：两张返修单全部手写，2729 字符）。
+
+    现在按陈述优先级取第一个非空文本：message → detail → claim → summary →
+    title → description → statement → evidence（字符串形态的验收依据）→
+    定位（``file:line``）。全部缺失才返回空串，由下游给自查话术。
+    """
+    for key in ("message", "detail", "claim", "summary", "title",
+                "description", "statement"):
+        val = raw_d.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return str(val)
+    ev = raw_d.get("evidence")
+    if isinstance(ev, str) and ev.strip():
+        return ev.strip()
+    if isinstance(ev, dict):
+        for key in ("message", "detail", "claim", "summary", "text", "note"):
+            val = ev.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    loc = []
+    for key in ("artifact", "file", "path"):
+        val = raw_d.get(key)
+        if isinstance(val, str) and val.strip():
+            loc.append(val.strip())
+            break
+    line = raw_d.get("line") or raw_d.get("lineno")
+    if loc:
+        return "%s:%s" % (loc[0], line) if line else loc[0]
+    return ""
 
 
 def normalize_issue(raw: Any, *, gate: str = "", scope: str = "",
@@ -489,7 +520,7 @@ def normalize_issue(raw: Any, *, gate: str = "", scope: str = "",
     review = str(raw_sev or "").strip().lower() == "review"
     severity = _severity(raw_sev, default_severity)
     code = str(raw_d.get("code") or "")
-    message = str(raw_d.get("message") or raw_d.get("detail") or "")
+    message = _issue_message(raw_d)
     # WP-4 版本期防御（v1.4 报告全面替换后可移除）：旧版（≤v1.3）
     # check_dialogue 报告把「coverage-map.md 缺少本小节的 dialogue-hook
     # 承接记录」归入 DIALOGUE_OTHER，其修复动作落在 coverage-map.md 而非
@@ -526,8 +557,6 @@ def normalize_issue(raw: Any, *, gate: str = "", scope: str = "",
             issue["evidence"]["fallback_target"] = route.fallback
     if route.category == "pdf_page_overflow":
         issue["artifact"] = issue["artifact"] or "student.pdf"
-    if route.category == "classroom_plan":
-        issue["artifact"] = issue["artifact"] or "classroom-plan.md"
     # warning/info 非阻断时不得带着“待派发”的修复种类（防止被误当作待办）
     if not issue["blocking"] and route.repair_kind in (
             "agent", "deterministic", "environment", "asset"):

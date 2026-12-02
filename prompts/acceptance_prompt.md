@@ -87,7 +87,8 @@
 2. **HTML 侧一眼可辨的失败**：乱码、双重转义（如字面 `&amp;lt;`、裸露的 `\fillin`）、KaTeX 未渲染的源码外泄（HTML 侧冒烟另论，不在本次范围；但审读包 `manifest.json` 的 `smoke.status` 非 `pass` 时，必须在结论中说明原因）；
 3. **smoke 缺失或未过目不得判 `PASS`**：`.pd/review/smoke/` 不存在、`smoke-manifest.json` 缺失、`png_count` 为 0，或 `smoke.status != "pass"`（按其 `note` 判断是工具缺失还是渲染失败），一律判 `NEEDS_EVIDENCE` 而非 `PASS`——缺的是证据，不是事实错误；
 4. **截图优先于文本视图**：`student-pages.txt`（`pdftotext` 抽取）的阅读顺序存疑时（双栏、图文混排），必须以渲染页截图为准，不得依据可能错序的文本补猜任务结构；
-5. **无视觉模型环境的人工复核替代**：若本次派发所用模型（及会话内全部可用模型）均不声明图像输入（读图工具以 `model "X" does not declare image input` 类错误失败），验收者确实无法亲自过目截图时，必须以 `.pd/review/smoke/human-review.json`（材料所有人/真人目视复核记录，逐张截图含 `judgment` 与 `evidence`）作为过目等价证据并在结论中引用该文件与其判定；该记录须由真人复核后落盘，验收者不得自行编造或替真人填写。辅助证据 `.pd/review/smoke/machine-check.json`（确定性像素分析：总墨量/分带密度/最大连续空白行/网格覆盖，用于排除大面积塌陷与整段空白）一并引用。两者齐备且 `smoke-manifest.json` 的 `smoke.status == "pass"` 时，视为满足本条 DoD；人工复核判任一张为 fail 时，按该截图对应的失败类型（缺字形/整段空白/宏泄漏/乱码）如实记 open issue 并判 `REVISE`。
+5. **视觉自审优先（默认），真人复核只是最后手段**：过目截图是审查方**自己的**判定动作，不是转交他人的流程。若你（本次派发所用模型）声明图像输入能力（`read_image` 工具可用，参数 `file_path`，支持 PNG/JPEG/WebP/GIF），必须**自己逐张打开** `.pd/review/smoke/` 下的冒烟 PNG，按上述四类失败（缺字形/整段空白/宏泄漏/乱码）逐图判定，并在结论中**按图写明你实际看到的内容**（每张一句结论 + 依据；只写"看起来没问题"不算过目）。`.pd/review/smoke/machine-check.json`（确定性像素分析：总墨量/分带密度/最大连续空白行/网格覆盖）是**佐证**：指标 `pass` 不能替代你的目视判定，指标 `suspect` 必须给出解释；两者冲突时以你亲眼所见为准并说明冲突。**只有**当读图工具以 `model "X" does not declare image input` 类错误失败（本环境确实没有图像输入）时，才退回 `.pd/review/smoke/human-review.json`（材料所有人/真人目视复核记录，逐张截图含 `judgment` 与 `evidence`；该记录须由真人复核后落盘，验收者不得自行编造或替真人填写）+ `machine-check.json` 双通道——两者齐备且 `smoke-manifest.json` 的 `smoke.status == "pass"` 时视为满足本条 DoD，并在结论中引用该文件与其判定；真人判任一张 fail 时，按该截图对应的失败类型如实记 open issue 并判 `REVISE`。**禁止**在有图像输入能力时要求或等待真人代看，也无权以"本路由无图像输入"为由判 `NEEDS_EVIDENCE`。
+6. **派发单条款优先**：派发单 `instruction` 与派发上下文里的 `SMOKE_EVIDENCE_CHANNEL` / `SMOKE_REVIEW_MODE` 已按审查方实际能力三态化（`vision-self-review` 自己读图 / `vision-first-with-fallback` 图像优先、读图失败才退双通道 / `human-evidence-path` 确定性无图像输入），与本节冲突时以派发单为准。
 
 该条款与确定性门禁**并列**：门禁全绿不代表排版正确，冒烟未过目同样不得放行。
 
@@ -135,7 +136,7 @@ dialogue-dependency-gap / dialogue-redundancy 分类，并单独核对：
 区分事实错误、证据不足、规则冲突和可选建议。不设找错数量指标。
 不直接改写正文，不推断未观察到的学生表现或生成过程。**验收标准：核心可在预算内完成（直接核对 .pd/reports/estimate.json 与 .pd/reports/check_budget.json 结构化报告，无需人工比对生硬手填分钟数）；自学题没有被误当课堂必做**。
 
-**渲染冒烟 DoD（出具 PASS 前强制）**：必须过目 `.pd/review/smoke/` 冒烟截图（首页 + 首个含 `\fillin` 选项组的页面）：PDF 缺字形/整段空白、HTML 乱码/双重转义一眼可辨；smoke 缺失、`png_count` 为 0 或未过目不得判 `PASS`（判 `NEEDS_EVIDENCE`）；`student-pages.txt` 阅读顺序存疑时以渲染页截图为准。**无视觉模型环境条款**：若你（及会话内全部可用模型）均不声明图像输入、无法亲自过目截图，则以 `.pd/review/smoke/human-review.json`（真人目视复核记录）为过目等价证据、`.pd/review/smoke/machine-check.json`（确定性像素分析）为辅助证据，两者齐备且 `smoke.status == "pass"` 时视为满足本条 DoD，并在结论中引用二者；人工复核判 fail 时按 `REVISE` 处理。
+**渲染冒烟 DoD（出具 PASS 前强制）**：必须过目 `.pd/review/smoke/` 冒烟截图（首页 + 首个含 `\fillin` 选项组的页面）：PDF 缺字形/整段空白、HTML 乱码/双重转义一眼可辨；smoke 缺失、`png_count` 为 0 或未过目不得判 `PASS`（判 `NEEDS_EVIDENCE`）；`student-pages.txt` 阅读顺序存疑时以渲染页截图为准。**视觉能力优先条款**：默认由你**自己用 `read_image`（参数 `file_path`）逐张打开冒烟 PNG** 并判定 ①缺字形 ②整段空白 ③宏泄漏 ④乱码，在结论里按图写明实际看到的内容；`.pd/review/smoke/machine-check.json`（确定性像素分析）作佐证，指标 `pass` 不能替代你的目视判定、`suspect` 必须解释。**仅当**读图工具以 `model "X" does not declare image input` 类错误失败时，才退回 `.pd/review/smoke/human-review.json`（真人目视复核记录，Agent 不得代填）+ `machine-check.json` 双通道，两者齐备且 `smoke.status == "pass"` 视为满足本条 DoD 并在结论中引用；真人复核判 fail 时按 `REVISE` 处理。有图像输入能力时不得要求真人代看，也不得以"无图像输入"判 `NEEDS_EVIDENCE`。派发上下文 `SMOKE_EVIDENCE_CHANNEL` / `SMOKE_REVIEW_MODE` 若已给出，以它为准。
 
 ### 输入约束（主 Agent 派发时提供）
 

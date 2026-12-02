@@ -72,7 +72,11 @@ RE_ANNOUNCE_SOLVED = re.compile(
 # 与 \fillin 同等视为"答案区"。此前的"零填空"判定只认 \fillin，于是
 # "……给出任意两列相等时 $\delta(A)=0$。\ansace{1.0cm}" 这类已经把结论
 # 留给学生落笔的小问，仍被判"未设置任何填空"而连续返修。
-RE_STUDENT_BLANK = re.compile(r"\\(?:fillin|ansspace|ansace)\b")
+# A31（2026-11-27）：header.tex 现在用 \providecommand 把 \anspace（单 s）、
+# \anssspace（三 s）、\ansace 全部转发到权威宏 \ansspace（P7 模板硬化），
+# LaTeX 侧四种拼写等价。门禁口径必须同步，否则换个拼写就把「学生已落笔」
+# 判成「零填空」再白烧一轮返修。
+RE_STUDENT_BLANK = re.compile(r"\\(?:fillin|anss+pace|ansace)\b")
 
 
 def norm_text(s):
@@ -87,10 +91,8 @@ def resolve_policy(values=None):
     """把扁平配置解析为门禁策略。
 
     - 缺 ``execution_profile`` → legacy：``pedagogy_policy``/``budget_policy``
-      取 LEGACY_EXECUTION_DEFAULTS（strict）、``require_classroom_plan``=True，
-      即旧项目行为一字不变；
-    - ``execution_profile=faithful_fast`` → 取 EXECUTION_DEFAULTS（advisory /
-      不要求额外教案）；
+      取 LEGACY_EXECUTION_DEFAULTS（strict），即旧项目行为一字不变；
+    - ``execution_profile=faithful_fast`` → 取 EXECUTION_DEFAULTS（advisory）；
     - 显式键永远优先于 profile 默认，并在 ``sources`` 中标记来源；
     - 未知 profile / 非法枚举抛 ``ExecutionPolicyError``，绝不静默降级。
     """
@@ -113,14 +115,6 @@ def resolve_policy(values=None):
         else:
             out[key] = ep.coerce_enum(raw, key, ep.EXECUTION_ENUMS[key])
             out["sources"][key] = "explicit"
-    raw_plan = values.get("require_classroom_plan")
-    if raw_plan is None:
-        out["require_classroom_plan"] = bool(defaults["require_classroom_plan"])
-        out["sources"]["require_classroom_plan"] = "default"
-    else:
-        out["require_classroom_plan"] = ep.normalize_bool(
-            raw_plan, "require_classroom_plan")
-        out["sources"]["require_classroom_plan"] = "explicit"
     return out
 
 

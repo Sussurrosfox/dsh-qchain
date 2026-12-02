@@ -67,8 +67,12 @@ TOKEN = re.compile(
 # 旧式切片（无 probchain）里判「这真的是题目」的特征：题目必有作答载体或题型
 # 标注。纯 \item 列表（参考文献、阅读清单、阅读约定条目）没有这些特征，不应
 # 被当成题目参与题量/时长统计。
+# A31（2026-11-27）：\ansspace 的三种手误拼写（\anspace 单 s、\anssspace 三 s、
+# \ansace 简写）现在都由 header.tex 的 \providecommand 转发到权威宏，LaTeX 侧
+# 一律能编译；统计侧若不跟着认，同一道题换个拼写就被判「不是题目」而漏计。
 RE_TASK_HINT = re.compile(
-    r"\\fillin|\\qtype|\\practicemode|\\ansspace|\\ansline|\\begin\{solution\}"
+    r"\\fillin|\\qtype|\\practicemode|\\anss+pace|\\ansace|\\ansline"
+    r"|\\begin\{solution\}"
 )
 
 

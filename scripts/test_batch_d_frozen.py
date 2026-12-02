@@ -35,7 +35,6 @@ from workflow.nodes import repair_nodes  # noqa: E402
 FROZEN_STRICT = {
     "pedagogy_policy": "strict",
     "budget_policy": "strict",
-    "require_classroom_plan": True,
     "repair_max_per_scope": 1,
     "repair_max_total": 1,
 }
@@ -79,9 +78,9 @@ class TFrozenPolicyModule(unittest.TestCase):
             self.assertEqual(merged["budget_policy"], "strict")
             drift = frozen_policy.policy_drift(
                 tmp, {"pedagogy_policy": "advisory",
-                      "require_classroom_plan": "false"})
+                      "budget_policy": "advisory"})
             self.assertEqual(sorted(d["key"] for d in drift),
-                             ["pedagogy_policy", "require_classroom_plan"])
+                             ["budget_policy", "pedagogy_policy"])
 
 
 class TFrozenGates(unittest.TestCase):
@@ -91,10 +90,9 @@ class TFrozenGates(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             make_self(tmp, "execution_profile: faithful_fast\n"
                            "pedagogy_policy: advisory\n"
-                           "require_classroom_plan: false\n", FROZEN_STRICT)
+                           "budget_policy: advisory\n", FROZEN_STRICT)
             policy = check_pedagogy.load_policy(tmp)
             self.assertEqual(policy["pedagogy_policy"], "strict")
-            self.assertIs(policy["require_classroom_plan"], True)
             self.assertEqual(policy["source"], "frozen")
             self.assertEqual(policy["sources"]["pedagogy_policy"], "frozen")
             self.assertEqual(len(policy.get("drift") or []), 2)
@@ -103,17 +101,16 @@ class TFrozenGates(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             make_self(tmp, "content_policy: faithful\n"
                            "pedagogy_policy: advisory\n"
-                           "budget_policy: advisory\n"
-                           "require_classroom_plan: false\n",
+                           "budget_policy: advisory\n",
                       FROZEN_STRICT)
             report = check_scope.check_scope_project(tmp)
             codes = [e.get("code") for e in report["errors"]]
-            self.assertEqual(codes.count("SCOPE_EXECUTION_POLICY_DRIFT"), 3)
+            self.assertEqual(codes.count("SCOPE_EXECUTION_POLICY_DRIFT"), 2)
 
     def test_no_drift_when_config_matches_frozen(self):
         with tempfile.TemporaryDirectory() as tmp:
-            make_self(tmp, "pedagogy_policy: strict\nbudget_policy: strict\n"
-                           "require_classroom_plan: true\n", FROZEN_STRICT)
+            make_self(tmp, "pedagogy_policy: strict\n"
+                           "budget_policy: strict\n", FROZEN_STRICT)
             self.assertEqual(frozen_policy.policy_drift(
                 tmp, ep.read_execution_overrides(os.path.join(tmp, "config.yaml"))), [])
 
@@ -152,8 +149,7 @@ class TConfigOverrideRejected(unittest.TestCase):
 
     def test_loosened_yaml_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
-            make_self(tmp, "pedagogy_policy: advisory\n"
-                           "require_classroom_plan: false\n", FROZEN_STRICT)
+            make_self(tmp, "pedagogy_policy: advisory\n", FROZEN_STRICT)
             policy = ep.resolve_resume(
                 ep.build_frozen_metadata(profile="faithful_fast",
                                          execution_config=FROZEN_STRICT), None)
@@ -164,8 +160,8 @@ class TConfigOverrideRejected(unittest.TestCase):
 
     def test_matching_yaml_is_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
-            make_self(tmp, "pedagogy_policy: strict\nbudget_policy: strict\n"
-                           "require_classroom_plan: true\n"
+            make_self(tmp, "pedagogy_policy: strict\n"
+                           "budget_policy: strict\n"
                            "repair_max_per_scope: 1\nrepair_max_total: 1\n",
                       FROZEN_STRICT)
             policy = ep.resolve_resume(

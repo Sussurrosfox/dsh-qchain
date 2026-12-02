@@ -916,6 +916,281 @@ def t_real_build():
                % (ok1, ok2, ok3, nums))
 
 
+# --------------------------------------- C. 答题留白宏 \ansspace（P7 回归）
+#
+# 缺陷复盘（CA_11.2 self/teacher.log:1510）：
+#   旧模板两版 \ansspace 语义不一致——
+#     教师版  \newcommand{\ansspace}[1]{\par\vspace{0.4ex}}
+#     学生版  \newcommand{\ansspace}[1]{\vspace{#1}}
+#   于是 (a) 切片写「\ansspace{0.6cm}\\」时，教师版 \par 之后紧跟 \\ 立刻
+#   「! LaTeX Error: There's no line here to end.」整章编译失败，学生版却通过；
+#   (b) 同一份切片的留白位置在两版里不一致（教师版在段落之后，学生版嵌在段内）。
+#   (c) 旧注释谎称「标准答题留白宏 \anssspace（双 s）」且「两分支在各自分支内已
+#   定义 \anssspace」——\anssspace 从未定义，写了就是 Undefined control sequence。
+# 本组断言把这三条钉死：双版定义都必须「\par + \vspace + 吞掉尾随 \\」，三种写法
+# （\ansspace{X} / \ansspace{X}\\ / \anssspace{X}）在教师版与学生版下都要真编译通过，
+# 且「独占一行」与「尾随换行符」两种写法的双版页数必须完全一致（语义等价的硬证据）。
+
+# 注意：定义体首行的 `{%` 里那个 % 本身就是注释（吃掉换行，标准 LaTeX 习惯），
+# 剥注释后只剩 `{`，故此处不能把 `%` 写进正则。
+ANS_DEF_RE = re.compile(r"\\newcommand\{\\ansspace\}\[1\]\{")
+
+# 五种可编译拼写：权威宏两种写法 + 三个转发别名。
+ANS_SPELLINGS = (
+    ("bare", r"\ansspace{%s}"),
+    ("trailing", r"\ansspace{%s}\\"),
+    ("triple_s", r"\anssspace{%s}"),
+    ("alias_single_s", r"\anspace{%s}"),
+    ("alias_ansace", r"\ansace{%s}"),
+)
+
+# 冒烟切片的留白高度（各不相同，便于在 PDF 上看出留白真的发生）
+ANS_HEIGHTS = ("0.8cm", "1.2cm", "1.5cm", "2cm")
+
+_ANS_SMOKE_CACHE = {}
+
+
+def _read_template(name):
+    with open(os.path.join(TEMPLATES, name), encoding="utf-8") as f:
+        return f.read()
+
+
+def _strip_latex_comments(src):
+    r"""删除 LaTeX 注释（未转义的 % 到行尾），只留真代码。
+
+    静态断言必须看「代码真相」而不是注释：header.tex 的历史复盘注释里逐字引用了
+    旧的错误定义 `\newcommand{\ansspace}[1]{\vspace{#1}}`，不剥注释的话断言会把
+    这段引用当成真定义（本次开发中确实踩过一次：defs[0] 抽到的是注释里的旧写法）。
+    """
+    return re.sub(r"(?m)(?<!\\)%.*$", "", src)
+
+
+def _ansspace_defs():
+    r"""按出现顺序抽出 header.tex 里 \ansspace 的定义体（教师版在前、学生版在后）。
+
+    用花括号配平扫描而不是正则整段匹配：定义体内部有 `\@ifnextchar\\{...}` 这样的
+    嵌套花括号与连续的 `\\`，正则很容易在第一个 `}` 就断掉。
+    """
+    src = _strip_latex_comments(_read_template("header.tex"))
+    bodies = []
+    for m in ANS_DEF_RE.finditer(src):
+        depth = 0
+        for j in range(m.end() - 1, len(src)):
+            if src[j] == "{":
+                depth += 1
+            elif src[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    bodies.append(src[m.end():j])
+                    break
+    return bodies
+
+
+def _ansspace_static_checks():
+    """返回 [(名称, ok, detail)]：header.tex / sec_template.tex 的静态契约。"""
+    hdr = _strip_latex_comments(_read_template("header.tex"))
+    sec = _read_template("sec_template.tex")
+    defs = _ansspace_defs()
+    tea = re.sub(r"\s+", "", defs[0] if len(defs) > 0 else "")
+    stu = re.sub(r"\s+", "", defs[1] if len(defs) > 1 else "")
+    out = [
+        # 权威定义只能有两处：教师分支一份、学生分支一份（多一份=某分支覆盖了另一分支）
+        ("留白宏权威定义恰好两处（教师/学生各一）", len(defs) == 2,
+         "defs=%d" % len(defs)),
+        # 教师版：\par 收束段落 → 0.4ex → 窥视并吞掉尾随 \\
+        (r"教师版=\par+\vspace{0.4ex}+吞尾随\\",
+         "\\par\\vspace{0.4ex}" in tea and "\\@ifnextchar\\\\" in tea,
+         tea),
+        # 学生版：与教师版同构，只有高度换成切片给的 #1（留白位置因此两版一致）
+        (r"学生版=\par+\vspace{#1}+吞尾随\\",
+         "\\par\\vspace{#1}" in stu and "\\@ifnextchar\\\\" in stu,
+         stu),
+        # 旧定义必须彻底消失：学生版裸 \vspace 正是双版位置不一致的根因
+        ("旧版裸 \\vspace 定义已消失",
+         "\\newcommand{\\ansspace}[1]{\\par\\vspace{0.4ex}}" not in hdr
+         and "\\newcommand{\\ansspace}[1]{\\vspace{#1}}" not in hdr,
+         "header.tex"),
+        # 三种写法都必须有定义：\ansspace（权威）+ \ansspace 的双 s/单 s/ansace 手误拼写
+        ("三 s 写法 \\anssspace 已定义并转发权威宏",
+         "\\providecommand{\\anssspace}[1]{\\ansspace{#1}}" in hdr, ""),
+        ("单 s 写法 \\anspace 已定义并转发权威宏",
+         "\\providecommand{\\anspace}[1]{\\ansspace{#1}}" in hdr, ""),
+        ("手误拼写 \\ansace 已定义并转发权威宏（check_pedagogy 认定其为答题空白）",
+         "\\providecommand{\\ansace}[1]{\\ansspace{#1}}" in hdr, ""),
+        # 吞行宏本体：只吞一个 \\，并吞掉 \\* 的星号
+        ("共享吞行宏 \\pdAnsGobbleNext 已定义",
+         "\\def\\pdAnsGobbleNext#1{\\@ifnextchar*{\\pdAnsGobbleStar}{}}" in hdr
+         and "\\def\\pdAnsGobbleStar*{}" in hdr, ""),
+        # \@ifnextchar 里的 @ 是字母，故定义必须包在 \makeatletter/\makeatother 之间
+        ("\\makeatletter 与 \\makeatother 配平",
+         hdr.count("\\makeatletter") == hdr.count("\\makeatother"),
+         "%d/%d" % (hdr.count("\\makeatletter"),
+                    hdr.count("\\makeatother"))),
+        # 切片模板必须同时示范两种写法（否则切片作者仍会以为 \\ 会炸）
+        ("切片模板同时示范「独占一行」与「尾随换行符」",
+         "\\ansspace{1.2cm}\\\\" in sec, "sec_template.tex"),
+    ]
+    return out
+
+
+def _ans_section(numeral, spellings, title, heights=None):
+    r"""生成答题留白冒烟切片：每问一个留白点，轮流使用 spellings 里的写法。
+
+    heights 缺省用 ANS_HEIGHTS；给一个长列表即可造出「大留白」变体（用于证明留白
+    真的生效：学生版累积高度会撑破一页，教师版压成 0.4ex 仍是一页）。
+
+    环境体必须逐行写（`\begin{solution}` / 内容 / `\end{solution}` 各占一行）：
+    学生版把 solution 交给 comment 包按行吞掉，`\begin{solution}内容\end{solution}`
+    挤在一行会让它找不到收尾标记而一路扫到文件末尾，报
+    「File ended while scanning use of \next.」——这是**用例**的写法问题，
+    不是模板问题（教师版是真环境，同一行也能过，故只有学生版炸）。
+    """
+    lines = [r"\section*{%s %s}" % (numeral, title),
+             r"\begin{probchain}"]
+    for i, h in enumerate(heights or ANS_HEIGHTS, 1):  # noqa: E501
+        tpl = spellings[(i - 1) % len(spellings)]
+        lines += [r"%% qid: ans-%d" % i,
+                  r"\item \qtype{进入题} 第 %d 问：写出推导过程。" % i,
+                  tpl % h,
+                  r"\begin{solution}",
+                  r"略。",
+                  r"\end{solution}",
+                  r"\begin{teacherNote}",
+                  r"留白校验。",
+                  r"\end{teacherNote}"]
+    lines.append(r"\end{probchain}")
+    return "\n".join(lines) + "\n"
+
+
+def _xelatex(workdir, target, passes=2):
+    """在 workdir 内按 build.py 的参数跑 xelatex（默认双 pass）。
+
+    返回 (errors, pages, log)：errors 为日志里所有「! ...」行，pages 取自
+    「Output written on <file> (N pages...」。
+    """
+    cmd = ["xelatex", "-halt-on-error", "-interaction=nonstopmode",
+           target + ".tex"]
+    for _ in range(passes):
+        r = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=300)
+        if r.returncode != 0:
+            break
+    log = ""
+    p = os.path.join(workdir, target + ".log")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8", errors="replace") as f:
+            log = f.read()
+    errors = re.findall(r"(?m)^!\s?(.*)$", log)
+    m = re.search(r"Output written on [^(]+\((\d+) pages?", log)
+    return errors, (int(m.group(1)) if m else 0), log
+
+
+def ansspace_smoke(spellings, title, heights=None):
+    """在临时目录里构建教师版+学生版；用完即删，不碰仓库也不碰 examples/。"""
+    with tempfile.TemporaryDirectory(prefix="qchain_p7_") as d:
+        make_project(d, ["sec1.tex"],
+                     {"sec1.tex": _ans_section("I", spellings, title,
+                                               heights)})
+        out = {}
+        for target in ("teacher", "student"):
+            errors, pages, log = _xelatex(d, target)
+            out[target] = {"errors": errors, "pages": pages, "log": log}
+    return out
+
+
+def _ansspace_build_smoke():
+    """真实编译冒烟：返回 (ok, detail, pages 表)。同一进程内只跑一次。"""
+    if _ANS_SMOKE_CACHE:
+        return (_ANS_SMOKE_CACHE["ok"], _ANS_SMOKE_CACHE["detail"],
+                _ANS_SMOKE_CACHE["tbl"])
+    variants = (
+        # (名称, 写法列表, 小节标题, 留白高度列表)
+        ("bare", [r"\ansspace{%s}"], "答题留白（独占一行）", None),
+        ("trailing", [r"\ansspace{%s}\\"], "答题留白（尾随换行符）", None),
+        ("mixed", [tpl for _, tpl in ANS_SPELLINGS], "答题留白（三写法混排）",
+         None),
+        # 下面两个变体**题目数完全相同、只有留白高度不同**，用来证明「留白真的
+        # 占版面、教师版真的压缩」：
+        #   short8 = 8 问 × 小高度（0.8/1.2/1.5/2cm 循环）
+        #   tall8  = 8 问 × 8cm（学生版 A3 横向双栏每页约 49cm，64cm 必然翻页）
+        # 期望：学生版 tall8 > short8（高度吃版面）；教师版 tall8 == short8
+        # （每处留白恒为 0.4ex，高度参数对教师版版面没有影响）。
+        # 若 \vspace 被吞掉（例如只剩一个 \par），学生版两者会相等，断言即失败。
+        ("short8", [r"\ansspace{%s}"], "答题留白（8 问小高度）",
+         list(ANS_HEIGHTS) * 2),
+        ("tall8", [r"\ansspace{%s}\\"], "答题留白（8 问 × 8cm）",
+         ["8cm"] * 8),
+    )
+    results = {}
+    for name, spellings, title, heights in variants:
+        results[name] = ansspace_smoke(spellings, title, heights)
+    tbl, detail = {}, []
+    for name, _, _, _ in variants:
+        for version in ("teacher", "student"):
+            r = results[name][version]
+            tbl[(name, version)] = r["pages"]
+            if r["errors"]:
+                detail.append("%s/%s 编译错误 %r" % (name, version,
+                                                    r["errors"][:3]))
+            if "no line here to end" in r["log"]:
+                detail.append("%s/%s 出现 There's no line here to end"
+                              % (name, version))
+            if r["pages"] <= 0:
+                detail.append("%s/%s 未产出页数" % (name, version))
+    # 语义等价的硬证据：同一版本下页数必须完全一致
+    for version in ("teacher", "student"):
+        if tbl[("bare", version)] != tbl[("trailing", version)]:
+            detail.append("%s 两写法页数不一致 bare=%d trailing=%d"
+                          % (version, tbl[("bare", version)],
+                             tbl[("trailing", version)]))
+        if tbl[("bare", version)] != tbl[("mixed", version)]:
+            detail.append("%s 三写法混排页数不一致 bare=%d mixed=%d"
+                          % (version, tbl[("bare", version)],
+                             tbl[("mixed", version)]))
+    # 学生版留白必须真的吃版面；教师版必须对这种高度不敏感（压缩为 0.4ex）
+    if tbl[("tall8", "student")] <= tbl[("short8", "student")]:
+        detail.append("学生版大留白未撑出版面：8×8cm=%d 页 <= 8×小高度=%d 页"
+                      % (tbl[("tall8", "student")],
+                         tbl[("short8", "student")]))
+    if tbl[("tall8", "teacher")] != tbl[("short8", "teacher")]:
+        detail.append("教师版受留白高度影响：8×8cm=%d 页 != 8×小高度=%d 页"
+                      % (tbl[("tall8", "teacher")],
+                         tbl[("short8", "teacher")]))
+    ok = not detail
+    _ANS_SMOKE_CACHE.update(ok=ok, detail=detail, tbl=tbl)
+    return ok, detail, tbl
+
+
+def _smoke_table(tbl):
+    return ("bare 教师/学生=%d/%d，trailing 教师/学生=%d/%d，"
+            "mixed 教师/学生=%d/%d，short8 教师/学生=%d/%d，"
+            "tall8(8×8cm) 教师/学生=%d/%d"
+            % (tbl[("bare", "teacher")], tbl[("bare", "student")],
+               tbl[("trailing", "teacher")], tbl[("trailing", "student")],
+               tbl[("mixed", "teacher")], tbl[("mixed", "student")],
+               tbl[("short8", "teacher")], tbl[("short8", "student")],
+               tbl[("tall8", "teacher")], tbl[("tall8", "student")]))
+
+
+def t_ansspace_macro_contract():
+    """P7 静态契约：双版 \ansspace 定义同构、三种写法齐备。"""
+    checks = _ansspace_static_checks()
+    bad = ["%s(%s)" % (n, d) for n, ok, d in checks if not ok]
+    report("答题留白宏 \\ansspace 双版语义统一（P7 静态契约）", not bad,
+           "失败项=%r" % bad)
+
+
+def t_ansspace_build_smoke():
+    """P7 真实编译：三种写法 × 教师版/学生版，全部 0 error 且页数口径一致。"""
+    if not shutil.which("xelatex"):
+        skip("答题留白宏真实编译冒烟（P7）", "缺少 xelatex")
+        return
+    ok, detail, tbl = _ansspace_build_smoke()
+    report("答题留白宏真实编译冒烟（P7：三种写法 × 教师/学生双版）", ok,
+           "；".join(detail))
+    print("      冒烟页数表：%s" % _smoke_table(tbl))
+
+
 def main():
     t_fillin_parser()
     t_fillin_options_gate()
@@ -933,6 +1208,8 @@ def main():
     t_knowledgebox_closure_gate()
     t_option_quality_gate()
     t_coverage_qid_fallback_block()
+    t_ansspace_macro_contract()
+    t_ansspace_build_smoke()
     t_real_build_dialogue()
     t_real_build()
     print("=" * 60)
@@ -942,6 +1219,53 @@ def main():
     print("全部通过（跳过 %d 项: %s）"
           % (len(_skips), ", ".join(_skips) or "无"))
     return 0
+
+
+# ------------------------------------------------ pytest 可收集入口（P7）
+#
+# 本文件主体是脚本式套件（t_* + main()，全部用例靠 main() 顺序驱动），pytest 按
+# 约定只收集 test_* 函数，因此历史上 `pytest scripts/test_templates.py` 一条都收
+# 不到（"no tests collected"，exit 1）。此处只为 P7 新增可收集的 pytest 入口：
+# 复用同一批实现（_ansspace_static_checks / _ansspace_build_smoke），不另写一份
+# 判定逻辑，避免脚本与 pytest 两条入口判定漂移。既有 t_* 用例保持原样不动。
+
+
+def _pytest_skip(name, why):
+    """pytest 下走 SKIP；无 pytest 时退回脚本式 skip()。"""
+    try:
+        import pytest
+    except ImportError:
+        skip(name, why)
+        return
+    pytest.skip(why)
+
+
+def test_ansspace_macro_contract():
+    """\ansspace 双版定义同构 + 三种写法齐备（纯静态，无需 xelatex）。"""
+    bad = [(n, d) for n, ok, d in _ansspace_static_checks() if not ok]
+    assert not bad, "P7 静态契约失败项: %r" % (bad,)
+
+
+def test_ansspace_compile_smoke():
+    """三种写法 × 教师版/学生版真编译：0 error，页数口径一致且留白真生效。"""
+    if not shutil.which("xelatex"):
+        _pytest_skip("答题留白宏真实编译冒烟（P7）", "缺少 xelatex")
+        return
+    ok, detail, tbl = _ansspace_build_smoke()
+    assert ok, "冒烟失败: %s（页数表 %s）" % ("；".join(detail),
+                                            _smoke_table(tbl))
+    assert tbl[("bare", "teacher")] == tbl[("trailing", "teacher")], _smoke_table(tbl)
+    assert tbl[("bare", "student")] == tbl[("trailing", "student")], _smoke_table(tbl)
+    # 三写法混排与独占一行的留白总量完全相同 → 双版页数必须一致
+    assert tbl[("bare", "teacher")] == tbl[("mixed", "teacher")], _smoke_table(tbl)
+    assert tbl[("bare", "student")] == tbl[("mixed", "student")], _smoke_table(tbl)
+    # 留白真的生效：同题目数下，8×8cm 在学生版撑出版面，在教师版毫无影响
+    assert tbl[("tall8", "student")] > tbl[("short8", "student")], \
+        _smoke_table(tbl)
+    assert tbl[("tall8", "teacher")] == tbl[("short8", "teacher")], \
+        _smoke_table(tbl)
+    assert tbl[("bare", "teacher")] > 0 and tbl[("bare", "student")] > 0, \
+        _smoke_table(tbl)
 
 
 if __name__ == "__main__":

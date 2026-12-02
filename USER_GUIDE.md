@@ -10,7 +10,7 @@
 
 > **Agent 接入层（DSH 插件）说明**：
 > - `qchain_pipeline` 工具的 `resume` 必须携带真人提供的 Phase 0 令牌（`token` 参数）；令牌由流水线写入 `.langgraph/phase0_token.txt`，严禁 Agent 自行读取。
-> - `qchain_gate` 工具为**严格只读体检**：`classroom_plan` 采用纯只读模式（`--check`），检测教案中的未替换占位符残留（如 `______`），不再破坏性覆盖教师的手改教案；`shuffle` 走 `--verify` 不改写切片源文件，`delivery` 走 `--dry-run` 只检查不发布 `release/`，`compare` 为 `--diagnostic` 诊断模式（报告会醒目标注"已跳过部分核对"，不得按完整通过解读）。
+> - `qchain_gate` 工具为**严格只读体检**：`budget` 核验课时预算、任务量与页数上限且从不改写工作区；`shuffle` 走 `--verify` 不改写切片源文件，`delivery` 走 `--dry-run` 只检查不发布 `release/`，`compare` 为 `--diagnostic` 诊断模式（报告会醒目标注"已跳过部分核对"，不得按完整通过解读）。
 > - `qchain_dispatch` 的 `request_ref` 是**单请求返修入口**，不是整批复原入口：逐单调用时每次并发槽只有 1 个请求（`laneCount=1`），同批 N 个请求会被逐条串行，白丢并行能力。整批复原一律改用 `batch_id`（详见本节第 5 小节）。
 
 ### 1. 启动流水线
@@ -86,7 +86,7 @@ python workflow/runner.py --project . --status
 | `content_policy` | `faithful` / `authoring` | **内容取向**：原料是否原样忠实呈现（faithful）还是允许增删与重构创作（authoring） | `config.yaml` 扁平键；Phase 0 冻结进 `intent-contract.json` |
 | `execution_profile` | `legacy` / `faithful_fast` | **执行图版本**：编译哪张 StateGraph（`legacy-v1` 还是 `faithful-fast-v1`） | `config.yaml` 扁平键；Phase 0 冻结为执行元数据 |
 | `agent_dispatch.profile` | `interactive` / `safe` / `fast` / `budget` | **并发调度档位**：同批最大并发请求数（`fast` 目标 4，`safe`/`interactive` 目标 1） | `config.yaml` 的 `agent_dispatch:` 块，或扁平 `agent_max_concurrency` |
-| `--profile` (CLI) | `self_study` / `teaching` / `classroom` | **交付模式**：是否设总时长硬上限及课堂教案生成规则 | CLI 命令行参数 `--profile` |
+| `--profile` (CLI) | `self_study` / `teaching` / `classroom` | **交付模式**：是否设总时长硬上限（教学预算校验规则随之切换） | CLI 命令行参数 `--profile` |
 
 **缺省行为与旧会话兼容**：
 - `execution_profile` 缺省即为 `legacy`。未声明该字段的新旧项目、以及所有历史检查点，一律继续沿用 `legacy-v1` 图执行，**绝不做静默换图迁移**。
@@ -114,7 +114,6 @@ $$\text{calls} = 1 + K + R$$
 - **教学建议项 (Advisory，仅在 faithful_fast 下生效)**：
   - `pedagogy_policy: advisory`（自学小问台阶数、问题密度等教学偏好仅在报告中给建议，不阻断流程）；
   - `budget_policy: advisory`（课时时间预算仅作估算报告，不阻断流程）；
-  - `require_classroom_plan: false`（不强求预先存在课堂教案）。
   - 注：若显式配置 `pedagogy_policy: strict` 或 `budget_policy: strict`，则恢复阻断行为。
 - **刚性一票否决门禁 (Hard Gates，永远不可降级，任何模式均一票否决)**：
   - **严格数学校验 (`validate_math.cjs` / KaTeX / TeX 公式解析)**：公式宏解析错误或渲染异常必阻断；
@@ -122,6 +121,31 @@ $$\text{calls} = 1 + K + R$$
   - **结构与编号门禁 (`check_numbering`)**：`% qid:` 唯一性、环境闭合与槽位配平；
   - **必需资源完整性**：模板、字体、KaTeX 离线包、`math-config.json` 缺一不可；
   - **构建与渲染门禁 (`build.py` / `check_render.py`)**：编译严重排版告警、丢失字符一律阻断。
+
+---
+
+### 4. 课堂选用：按需讲授（v3.5.0 起不再生成课表）
+
+课堂永远按教师的临场判断推进，所以流水线**不再产出 `classroom-plan.md`（教案/课时时间表）**，也不再有任何门禁要求它存在；删掉的是「一张要照着走的表」，留下的是「一套可自由挑的题」。
+
+- **不再存在的部件**：`classroom-plan.md`、`scripts/gen_classroom_plan.py`、`qchain_gate classroom_plan`、执行开关 `require_classroom_plan`。旧 `config.yaml` 里若仍写着该键，只做兼容接受并**静默忽略**（不报错、不影响流程）。
+- **唯一的选材来源**：`coverage-map.md`。它逐行给出 `原文节点 / section / objective / problem / delivery_role / practice_mode / carrier_qid / planned_minutes / teach_method / pitfall`，上课时按行挑即可——`delivery_role`（`core` 必讲 / `support` 选讲 / `reference` 参考等）标明轻重，`planned_minutes` 是每题估时。
+- **可选登记：这节课实际讲哪几道题**（不登记也能正常交付，只是预算报告按全量容量估算）。在 `self/.pd/classroom-selection.json` 手写：
+
+  ```json
+  {
+    "schema_version": 1,
+    "selected_carriers": [
+      { "section": "sec1", "qid": "Q1.4.3" },
+      { "section": "sec2", "qid": "Q1.4.7" }
+    ]
+  }
+  ```
+
+  `python scripts/check_budget.py self --stage delivery` 会按所选载体复核课时：
+  `SELECTION_INVALID`（schema 不符/条目缺字段）与 `SELECTION_CARRIER_UNKNOWN`（qid 不在覆盖表内）属于定位错误；
+  文件不存在时只给一条「未指定课堂选择」的 advisory，不阻断交付。
+- **课时预算仍然有效**：`lesson_minutes`（默认 90）、`BUDGET_LESSON_MINUTES_OVERFLOW`、`core_task_limit`（默认 12 道）与 `STUDENT_PDF_PAGE_OVERFLOW` 全部照旧；区别只是它们现在报的是「全量容量的估算」，而不是一份强制课表。
 
 ---
 
@@ -153,21 +177,17 @@ $$\text{calls} = 1 + K + R$$
    - 由 `scripts/estimate_minutes.py` 提取切片小问台阶（sub_items）与填空动作（fillins）确定性自动估算耗时（`.pd/reports/estimate.json`）；
    - `check_budget.py` 进行刚性硬约束判定：`opening + closing + buffer + core + support_inclass <= lesson_minutes`，取消 20% 软顶豁免，超支阻断交付（`.pd/reports/check_budget.json`）。
 
-5. **教案占位符只读体检门禁 (`classroom_plan`)**
-   - `qchain_gate classroom_plan` 采用严格只读体检模式（`gen_classroom_plan.py --check`）；
-   - 扫描 `self/classroom-plan.md` 中的未替换占位符残留（如 `______`），检测到残留即报警，绝不破坏性覆写教师已手动修改优化的教案正文。
-
-6. **XeLaTeX 双源编译排版门禁 (`build.py`)**
+5. **XeLaTeX 双源编译排版门禁 (`build.py`)**
    - 自动执行双遍编译，生成大8开横版双栏 `student.pdf` 与 `teacher.pdf`；
    - 严格拦截未定义引用、`Overfull \hbox > 10pt`、栏数自动变更及严重排版警告。
 
-7. **双版防泄露比对门禁 (`compare_versions`)**
+6. **双版防泄露比对门禁 (`compare_versions`)**
    - 通过文本与宏语法扫描，确保学生版学案绝对不包含【解】、【证明】、参考解答与教师专用批注。
 
-8. **独立教学验收门禁 (`pedagogical_acceptance`)**
+7. **独立教学验收门禁 (`pedagogical_acceptance`)**
    - 站在学生实际可见内容视角，审读知识依赖是否闭合、是否存在隐性偷步。
 
-9. **最终原子交付门禁 (`deliver.py`)**
+8. **最终原子交付门禁 (`deliver.py`)**
    - 先跑随机打乱（幂等）再跑编号/对话/构建/比对，核验 `.pd/confirmed-spec.json` 的 SHA-256 签名防篡改对账，汇总全部门禁证据，原子发布至 `release/`，生成具备密码学数字摘要的 `manifest.json`。
    - **渲染冒烟硬门槛（复盘 §4.4.1）**：PDF 交付前自动执行 `render_smoke.py` 并校验冒烟证据（报告 pass 且截图 ≥1 张）；缺证据一律拒绝发布。`--skip-smoke` 可显式跳过（不推荐，跳过事实记入交付说明）。
 
@@ -197,7 +217,6 @@ $$\text{calls} = 1 + K + R$$
 | `python scripts/render_smoke.py self/` | 手动双模视觉冒烟（PNG 落 .pd/review/smoke/；`--pdfs student` 可限定范围；审读包已自动调用） |
 | `python scripts/estimate_minutes.py self/` | 运行切片确定性结构耗时估算（提取小问/填空） |
 | `python scripts/check_budget.py self/` | 校验课时预算硬约束（取消 20% 软顶豁免） |
-| `python scripts/gen_classroom_plan.py self/ --check` | 教案纯只读体检（检测占位符残留，不覆盖手改教案） |
 | `python scripts/build.py self` | 仅重建双版 PDF 并验收（需先执行打乱） |
 | `python scripts/shuffle_options.py self` | 选择题选项随机打乱（幂等；也可 `--verify` 只读复核） |
 | `python -X utf8 -m pytest scripts workflow -q` | 运行全量测试套件（scripts/ 与 workflow/ 下所有 test_*.py） |

@@ -1,7 +1,7 @@
 """test_faithful_policy.py — 任务卡 11 回归：教学偏好与容量预算改为可选策略。
 
-对应 DATA-CONTRACTS C1（execution_profile / pedagogy_policy / budget_policy /
-require_classroom_plan）、C2（问题→默认动作表）、C10（教师课堂选用范围）。
+对应 DATA-CONTRACTS C1（execution_profile / pedagogy_policy / budget_policy）、
+C2（问题→默认动作表）、C10（教师课堂选用范围）。
 
 覆盖五组验收断言：
   POL-01 忠实原文的单问核心定理切片在 advisory 下通过，不被强制扩成 4~7 问；
@@ -9,7 +9,7 @@ require_classroom_plan）、C2（问题→默认动作表）、C10（教师课�
          不得伪装成一题，必须报数据不足并定位；
   POL-03 全材料超量但教师已选范围达标时通过且原文未删；strict 真实超量仍失败；
   POL-04 硬事实/交付缺陷（结构坏、漏原文主体、确认态被篡改）在任何策略下仍失败，
-         关掉教案要求不关闭来源与数学门禁；
+         教学偏好/预算降为 advisory 不关闭来源与数学门禁；
   POL-05 缺新策略的旧项目行为不变（legacy=strict）；advisory 警告不派发修复 Agent。
 
 全部用例在 tempfile 虚拟目录内构造工程，绝不写真实项目目录。
@@ -34,7 +34,6 @@ for _p in (SCRIPTS, ENGINE_ROOT):
 import check_budget as cb              # noqa: E402
 import check_fidelity as cf            # noqa: E402
 import check_pedagogy as cp            # noqa: E402
-import gen_classroom_plan as gcp       # noqa: E402
 import source_inventory as inv         # noqa: E402
 import test_issue_routing as tir       # noqa: E402
 from workflow import contracts         # noqa: E402
@@ -47,10 +46,10 @@ from workflow.nodes import build_nodes as bn  # noqa: E402
 # 配置与 fixture 常量
 # ---------------------------------------------------------------------------
 
-# 旧项目（无任何新策略键）→ 必须保持 legacy 语义：strict / strict / 要求教案
+# 旧项目（无任何新策略键）→ 必须保持 legacy 语义：strict / strict
 LEGACY_CFG = ("delivery_profile: teaching\nlesson_minutes: 90\n"
               "max_student_pages: 6\n")
-# 新任务：Phase 0 明示 faithful_fast → 教学偏好/预算默认 advisory、教案不要求
+# 新任务：Phase 0 明示 faithful_fast → 教学偏好/预算默认 advisory
 FAST_CFG = LEGACY_CFG + "execution_profile: faithful_fast\n"
 # 用户显式要求 strict → 逐条恢复硬阻断（必须显式，不得静默）
 STRICT_FAST_CFG = (FAST_CFG + "pedagogy_policy: strict\n"
@@ -405,8 +404,8 @@ class POL04_FactGatesSurviveAdvisory(Base):
         self.assertEqual(res.category, "config")
         self.assertIn("确认态对账失败", "\n".join(res.problems))
 
-    def test_no_classroom_plan_required_but_source_gate_stays_closed(self):
-        """POL-04：关掉教案要求不关闭来源门禁——漏原文主体仍 FAIL。"""
+    def test_advisory_does_not_open_the_source_gate(self):
+        """POL-04：advisory 不关闭来源门禁——漏原文主体仍 FAIL。"""
         root = os.path.join(self.d, "proj")
         os.makedirs(root)
         with open(os.path.join(root, "8.md"), "w", encoding="utf-8") as f:
@@ -432,31 +431,18 @@ class POL04_FactGatesSurviveAdvisory(Base):
         codes = sorted({e["code"] for e in res["errors"]})
         self.assertIn("FIDELITY_SOURCE_NOT_COVERED", codes, codes)
 
-    def test_delivery_without_plan_passes_when_plan_not_required(self):
-        """POL-04：require_classroom_plan=false → 缺教案不再阻断（只提示）。"""
-        self.write("config.yaml", FAST_CFG)
-        self.write("coverage-map.md", COVERAGE_HEADER + cov_row("SRC-01", "sec1", "q1"))
-        res = cb.check_budget_project(self.self_dir, "delivery")
-        self.assertEqual(res.problems, [], res.problems)
-        self.assertEqual(res.stats["classroom_plan"], "not-required")
-        self.assertIn("未要求课堂计划", "\n".join(res.warnings))
-
-    def test_delivery_without_plan_still_fails_when_plan_required(self):
-        """POL-04：legacy（要求教案）→ 缺教案仍按 CLASSROOM_PLAN_MISSING 阻断。"""
-        self.write("config.yaml", LEGACY_CFG)
-        self.write("coverage-map.md", COVERAGE_HEADER + cov_row("SRC-01", "sec1", "q1"))
-        res = cb.check_budget_project(self.self_dir, "delivery")
-        self.assertIn("CLASSROOM_PLAN_MISSING",
-                      json.dumps(res.issue_meta, ensure_ascii=False))
-        self.assertEqual(res.category, "artifact")
-
-    def test_generate_plan_does_not_block_when_plan_not_required(self):
-        """POL-04：教案不要求时，生成失败不再让确定性步骤 HALT（返回 0）。"""
-        self.write("config.yaml", FAST_CFG)
-        self.write("coverage-map.md", "# 覆盖表（无表格）\n\n无有效节点。\n")
-        self.assertEqual(gcp.generate(self.self_dir), 0)
-        self.write("config.yaml", LEGACY_CFG)
-        self.assertNotEqual(gcp.generate(self.self_dir), 0)
+    def test_delivery_budget_is_clean_without_any_classroom_plan(self):
+        """POL-04：课堂教案组件删除后，delivery 预算不再看教案、也不产教案统计。"""
+        for cfg in (LEGACY_CFG, FAST_CFG):
+            with self.subTest(cfg=cfg):
+                self.write("config.yaml", cfg)
+                self.write("coverage-map.md",
+                           COVERAGE_HEADER + cov_row("SRC-01", "sec1", "q1"))
+                res = cb.check_budget_project(self.self_dir, "delivery")
+                self.assertEqual(res.problems, [], res.problems)
+                self.assertNotIn("classroom_plan", res.stats)
+                self.assertNotIn("课堂计划",
+                                 "\n".join(list(res.warnings) + list(res.problems)))
 
 
 # ---------------------------------------------------------------------------
@@ -466,20 +452,20 @@ class POL04_FactGatesSurviveAdvisory(Base):
 class POL05_LegacyCompatAndNoAgent(Base):
 
     def test_missing_policy_keys_resolve_to_legacy_defaults(self):
-        """POL-05：缺新策略的旧项目 → legacy / strict / strict / 要求教案。"""
+        """POL-05：缺新策略的旧项目 → legacy / strict / strict。"""
         policy = cp.resolve_policy({})
         self.assertEqual(policy["execution_profile"], "legacy")
         self.assertEqual(policy["pedagogy_policy"], "strict")
         self.assertEqual(policy["budget_policy"], "strict")
-        self.assertIs(policy["require_classroom_plan"], True)
+        self.assertNotIn("require_classroom_plan", policy)
         self.assertEqual(policy["sources"]["pedagogy_policy"], "default")
 
     def test_fast_profile_defaults_to_advisory(self):
-        """POL-05：faithful_fast 默认 advisory，不要求教案。"""
+        """POL-05：faithful_fast 默认 advisory。"""
         policy = cp.resolve_policy({"execution_profile": "faithful_fast"})
         self.assertEqual(policy["pedagogy_policy"], "advisory")
         self.assertEqual(policy["budget_policy"], "advisory")
-        self.assertIs(policy["require_classroom_plan"], False)
+        self.assertNotIn("require_classroom_plan", policy)
 
     def test_explicit_key_overrides_profile_default(self):
         """POL-05：显式键优先于 profile 默认，逐条可混搭。"""
@@ -517,11 +503,11 @@ class POL05_LegacyCompatAndNoAgent(Base):
 
 
 # ---------------------------------------------------------------------------
-# POL-06（T3 集成）：教案可选、advisory 只提示不派 Agent、硬门禁不受影响
+# POL-06（T3 集成）：advisory 只提示不派 Agent、硬门禁不受影响（教案组件已删除）
 # ---------------------------------------------------------------------------
 
 class POL06_T3OptionalPlanAndAdvisoryNotRepair(unittest.TestCase):
-    """在 T3 节点层验证：关掉教案要求 ≠ 关掉来源/数学门禁。"""
+    """在 T3 节点层验证：advisory ≠ 关掉来源/数学门禁。"""
 
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="qct_pol_t3_")
@@ -565,12 +551,11 @@ class POL06_T3OptionalPlanAndAdvisoryNotRepair(unittest.TestCase):
                                for i in raw["issues"]],
                        category=raw.get("category"))
 
-    def test_fast_profile_skips_plan_and_advisory_warning_is_not_a_repair(self):
-        """faithful_fast：不预生成教案；超量只提示 → PROCEED，不派修复 Agent。"""
+    def test_fast_profile_advisory_warning_is_not_a_repair(self):
+        """faithful_fast：超量只提示 → PROCEED，不派修复 Agent。"""
         self.project(FAST_CFG)
         tir.FakeGateRunner.overrides = {"check_budget": self.real_budget_report()}
         patch = bn.node_t3_checks(dict(self.state))
-        self.assertNotIn("gen_classroom_plan.py", tir.FakeScriptRunner.scripts)
         self.assertEqual(patch["routing_action"], "PROCEED", patch)
         raw = tir.FakeGateRunner.overrides["check_budget"]["raw_report"]
         severities = {i["severity"] for i in raw["issues"]}
@@ -578,15 +563,8 @@ class POL06_T3OptionalPlanAndAdvisoryNotRepair(unittest.TestCase):
         self.assertIn("未指定课堂选择",
                       json.dumps(raw["issues"], ensure_ascii=False))
 
-    def test_legacy_profile_still_prepares_plan_before_check(self):
-        """legacy：仍先确定性生成教案再检查（旧行为不变）。"""
-        self.project(LEGACY_CFG)
-        patch = bn.node_t3_checks(dict(self.state))
-        self.assertIn("gen_classroom_plan.py", tir.FakeScriptRunner.scripts)
-        self.assertEqual(patch["routing_action"], "PROCEED", patch)
-
-    def test_source_gate_still_blocks_when_plan_not_required(self):
-        """faithful_fast：来源门禁报错仍然阻断（教案可选不放松硬门禁）。"""
+    def test_source_gate_still_blocks_under_advisory(self):
+        """faithful_fast：来源门禁报错仍然阻断（advisory 不放松硬门禁）。"""
         self.project(FAST_CFG)
         tir.FakeGateRunner.overrides = {
             "check_fidelity": tir.raw_issue_report(

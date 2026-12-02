@@ -36,7 +36,7 @@ TEMPLATES_DIR = os.path.join(ENGINE_ROOT, "templates")
 
 TEMPLATE_FILES = [
     "main.tex", "header.tex", "footer.tex", "student.tex", "teacher.tex",
-    "config.yaml", "sec_template.tex", "classroom-plan.md", "error-log.md", "overview-guide.md"
+    "config.yaml", "sec_template.tex", "error-log.md", "overview-guide.md"
 ]
 
 

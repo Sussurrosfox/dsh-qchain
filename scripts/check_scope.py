@@ -225,8 +225,8 @@ def check_scope_project(workdir):
     # ---- 5b. 执行策略漂移（F3）----
     # 执行契约与内容契约同在 Phase 0 冻结。旧实现只比对 content_policy，
     # 于是把 config.yaml 的 pedagogy_policy/budget_policy 改成 advisory、
-    # require_classroom_plan 改成 false、repair_max_* 改大，都不报警——
-    # 已冻结的严格策略被当前 YAML 悄悄放宽。这里逐键比对，漂移即阻断。
+    # repair_max_* 改大，都不报警——已冻结的严格策略被当前 YAML 悄悄放宽。
+    # 这里逐键比对，漂移即阻断。
     try:
         declared_exec = ep.read_execution_overrides(
             os.path.join(self_dir, CONFIG_REL))

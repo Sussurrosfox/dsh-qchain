@@ -58,7 +58,6 @@ IMPLEMENTED_GRAPH_VERSIONS = (GRAPH_VERSION_LEGACY, GRAPH_VERSION_FAST)
 EXECUTION_DEFAULTS = {
     "pedagogy_policy": "advisory",
     "budget_policy": "advisory",
-    "require_classroom_plan": False,
     "writer_batch_max_sections": 2,
     "writer_batch_max_source_chars": 16000,
     "agent_prompt_max_chars": 32000,
@@ -74,7 +73,6 @@ OVERRIDE_KEYS = EXECUTION_KEYS + ("execution_profile",)
 LEGACY_EXECUTION_DEFAULTS = {
     "pedagogy_policy": "strict",
     "budget_policy": "strict",
-    "require_classroom_plan": True,
     "writer_batch_max_sections": 1,
     "writer_batch_max_source_chars": None,
     "agent_prompt_max_chars": None,
@@ -86,7 +84,9 @@ EXECUTION_ENUMS = {
     "pedagogy_policy": ("advisory", "strict"),
     "budget_policy": ("advisory", "strict"),
 }
-EXECUTION_BOOL_KEYS = ("require_classroom_plan",)
+#: 布尔型执行键（课堂教案组件删除后已无布尔键；保留结构与解析分支，
+#: 新增布尔策略键时直接加名即可）。
+EXECUTION_BOOL_KEYS = ()
 EXECUTION_INT_KEYS = (
     "writer_batch_max_sections",
     "writer_batch_max_source_chars",
@@ -246,7 +246,7 @@ def resolve_execution_config(values: Optional[Mapping[str, Any]]) -> Dict[str, A
 
 
 def read_execution_overrides(config_path: Optional[str]) -> Dict[str, Any]:
-    """从 config.yaml 读取执行相关键的原始取值（只认这 9 个键）。
+    """从 config.yaml 读取执行相关键的原始取值（只认 EXECUTION_KEYS 里的键）。
 
     与 scripts/gen_config.py 的扁平语义一致：优先 PyYAML，缺失时按
     `key: value` 行解析；只返回执行键，不解释其它配置。
@@ -482,9 +482,8 @@ def assert_config_not_overriding(self_dir: Optional[str], policy: Mapping[str, A
     重新确认（新 thread），否则旧会话会被当前 YAML 静默换图。
 
     F3：不只比 execution_profile——``pedagogy_policy`` / ``budget_policy`` /
-    ``require_classroom_plan`` / ``repair_max_*`` 这些同样在 Phase 0 冻结，
-    改 YAML 让已开始的会话被放宽（strict→advisory、必需教案→可选）同样属于
-    「静默改写已确认策略」，必须显式拒绝。
+    ``repair_max_*`` 这些同样在 Phase 0 冻结，改 YAML 让已开始的会话被放宽
+    （strict→advisory）同样属于「静默改写已确认策略」，必须显式拒绝。
     """
     if not self_dir:
         return

@@ -159,6 +159,8 @@ def test_runtime_agnostic_bytes_survives_missing_yaml(tmp_path, monkeypatch):
 
 _EC = {
     "pedagogy_policy": "advisory", "budget_policy": "advisory",
+    # 旧检查点冻结的执行契约里还留着已废弃的 require_classroom_plan（3.5.0
+    # 删除课堂教案组件）；读回时按"冻结键过滤"忽略，这里刻意保留以覆盖该路径。
     "require_classroom_plan": False, "writer_batch_max_sections": 2,
     "writer_batch_max_source_chars": 16000, "agent_prompt_max_chars": 32000,
     "repair_max_per_scope": 2, "repair_max_total": 6,

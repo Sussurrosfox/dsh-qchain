@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 TOOL_VERSION = "2.0"
 r"""
-check_budget.py — 题链教学预算、长链密度与翻转教案完备性门禁
+check_budget.py — 题链教学预算与长链密度门禁
 
 检查项:
   1. 确认态对账 (修复 F2):
@@ -16,8 +16,7 @@ check_budget.py — 题链教学预算、长链密度与翻转教案完备性门
      - self_study 自学模式下不设时长上限；
   4. 核心任务数量上限 (Core Task Limit):
      - core 任务数量不得超过限制（默认 12 道）；
-  5. 翻转教案与页数交付检查 (Stage: delivery，修复 F6, F7, F8):
-     - classroom-plan.md 必须已生成且填充实质内容（非空白占位模板，长度 >= 200）；
+  5. 页数交付检查 (Stage: delivery，修复 F8):
      - student.pdf 页数不得超过上限（默认 6 页），无法解析时显式记录 SKIPPED；
   6. 结构化分类输出 (修复 F9):
      - category: ok | coverage | section | config | artifact，严格符合 C3 契约。
@@ -40,9 +39,9 @@ SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPTS)
 import evidence  # noqa: E402
 import gen_config  # noqa: E402
-import gen_classroom_plan  # noqa: E402
+import coverage_map  # noqa: E402
 import estimate_minutes  # noqa: E402
-# 卡 11：预算/教案策略复用 C1 的解析器（check_pedagogy.load_policy →
+# 卡 11：预算策略复用 C1 的解析器（check_pedagogy.load_policy →
 # workflow/execution_policy），不另造开关。
 import check_pedagogy  # noqa: E402
 
@@ -127,6 +126,71 @@ def unique_carrier_rows(rows):
     return out, len(rows)
 
 
+#: 一旦出现在 qid 位置上就必然是**列错位**（而不是题号拼错）的词汇：
+#: delivery_role / practice_mode 的缺省取值域。单元格内容里写裸竖线
+#: （如 LaTeX 范数 `\|a×b\|`）会让朴素切分多切出列，carrier_qid 列右移一格
+#: 恰好落到 delivery_role 上——实测 CA_11.2 的 qid 读出 "core"。
+NON_QID_ROLE_TOKENS = frozenset({
+    "core", "support", "self-study", "selfstudy", "self_study", "reference",
+    "task", "guided", "guide", "optional", "required", "main", "sub",
+    "核心", "支撑", "自学", "参考", "任务", "引导",
+})
+
+
+def _norm_token(value):
+    return str(value or "").strip().lower().replace(" ", "")
+
+
+def looks_like_non_qid_token(value, role_vocab=()):
+    """qid 位置上是否是 delivery_role / practice_mode 词汇（而非题号）。
+
+    ``role_vocab`` 传同一份 coverage-map 中其它行实际出现的 delivery_role /
+    practice_mode 取值，用于覆盖本工程自定义的角色词。
+    """
+    norm = _norm_token(value)
+    if not norm:
+        return False
+    vocab = {_norm_token(t) for t in NON_QID_ROLE_TOKENS}
+    vocab.update(_norm_token(v) for v in role_vocab if _norm_token(v))
+    return norm in vocab
+
+
+def role_vocab_from_rows(rows):
+    """收集 coverage-map 行里出现的角色/模式词汇（供列错位自检使用）。"""
+    vocab = set()
+    for r in rows or ():
+        for key in ("delivery_role", "practice_mode"):
+            val = (r.get(key) or "").strip()
+            if val:
+                vocab.add(val)
+    return vocab
+
+
+def format_fallback_message(fb, role_vocab=()):
+    """组装 qid 顺序兜底（fallback）问题文案。
+
+    当兜底发生在「carrier_qid 位置读出 delivery_role 词汇」时，额外给出
+    表格竖线转义的定位提示——这类列错位不是拼写问题，照着拼写排查只会空转。
+    """
+    expected_qid = fb.get("expected_qid")
+    msg = (
+        f"coverage-map 节点 {fb.get('node_id')} 的 qid "
+        f"'{expected_qid}' 在 {fb.get('section')} 中"
+        f"未精确匹配，顺序兜底到第 {int(fb.get('fallback_index') or 0) + 1} "
+        f"道题（qid={fb.get('fallback_qid')}）；"
+        f"请检查 qid 拼写或补充 carrier_qid 显式复用"
+    )
+    if looks_like_non_qid_token(expected_qid, role_vocab):
+        msg += (
+            f"。⚠️ 疑似表格竖线转义导致列错位：carrier_qid 位置读出的是 "
+            f"delivery_role/practice_mode 词汇 '{expected_qid}'，不是题号。"
+            f"请检查 coverage-map.md 该行（节点 {fb.get('node_id')}）单元格内是否用了"
+            f"裸 `|`（如 LaTeX 范数 `\\|a×b\\|`、`\\|r'(t)\\|`）——"
+            f"单元格内竖线必须转义成 `\\|` 或改写为 `‖`，否则整行右移、carrier_qid 读到相邻列"
+        )
+    return msg
+
+
 class BudgetResult(tuple):
     """兼顾元组解包 (problems, warnings, stats) 与属性访问/分类访问的门禁结果类。"""
     def __new__(cls, problems, warnings, stats, category="ok", estimates_ref=None,
@@ -186,7 +250,7 @@ def count_pdf_pages(pdf_path):
 
 
 def check_budget_project(pdir, stage="planning"):
-    """执行预算、密度与教案门禁校验。"""
+    """执行预算、密度与页数交付门禁校验。"""
     pdir = os.path.abspath(pdir)
     cov_path = os.path.join(pdir, "coverage-map.md")
     problems = []
@@ -202,20 +266,19 @@ def check_budget_project(pdir, stage="planning"):
     def _tag(msg, code, artifact):
         issue_meta[msg] = {"code": code, "artifact": artifact}
 
-    # 卡 11：预算/教案策略（faithful_fast 默认 advisory + 不要求教案；
-    # 缺新策略的旧项目 → legacy：strict + 要求教案，行为一字不变）。
+    # 卡 11：预算策略（faithful_fast 默认 advisory；缺新策略的旧项目 →
+    # legacy：strict，行为一字不变）。
     try:
         policy = check_pedagogy.load_policy(pdir)
     except Exception as e:
         policy = {"execution_profile": "legacy", "pedagogy_policy": "strict",
-                  "budget_policy": "strict", "require_classroom_plan": True,
+                  "budget_policy": "strict",
                   "sources": {}}
         warnings.append(f"读取执行策略失败，按 legacy 严格语义处理: {e}")
     advisory_budget = str(policy.get("budget_policy", "strict")).lower() != "strict"
     stats["execution_profile"] = policy.get("execution_profile", "legacy")
     stats["pedagogy_policy"] = policy.get("pedagogy_policy", "strict")
     stats["budget_policy"] = policy.get("budget_policy", "strict")
-    stats["require_classroom_plan"] = bool(policy.get("require_classroom_plan", True))
     stats["policy_sources"] = dict(policy.get("sources") or {})
 
     def _limit(msg, code, artifact):
@@ -296,7 +359,7 @@ def check_budget_project(pdir, stage="planning"):
         core_rows = []
         support_rows = []
     else:
-        rows = gen_classroom_plan.parse_coverage_map(cov_path)
+        rows = coverage_map.parse_coverage_map(cov_path)
         if not rows:
             msg = "coverage-map.md 表格为空或格式未包含有效节点"
             problems.append(msg)
@@ -420,14 +483,12 @@ def check_budget_project(pdir, stage="planning"):
             if est_data:
                 fallbacks = est_data.get("_fallback_matches", [])
                 if fallbacks:
+                    # 列错位自检：carrier_qid 位置读出 delivery_role/practice_mode
+                    # 词汇（如 "core"）说明该行被裸竖线多切了列——文案直接指向
+                    # 表格竖线转义，而不是让作者去猜 qid 拼写。
+                    role_vocab = role_vocab_from_rows(rows)
                     for fb in fallbacks:
-                        msg = (
-                            f"coverage-map 节点 {fb['node_id']} 的 qid "
-                            f"'{fb['expected_qid']}' 在 {fb['section']} 中"
-                            f"未精确匹配，顺序兜底到第 {fb['fallback_index']+1} "
-                            f"道题（qid={fb['fallback_qid']}）；"
-                            f"请检查 qid 拼写或补充 carrier_qid 显式复用"
-                        )
+                        msg = format_fallback_message(fb, role_vocab)
                         problems.append(msg)
                         coverage_problems.append(msg)
 
@@ -466,10 +527,10 @@ def check_budget_project(pdir, stage="planning"):
                 pitfall = (r.get("pitfall") or "").strip().lower()
 
                 if method in PLACEHOLDER_WORDS:
-                    msg = f"{r.get('node_id')} ({qid}): 缺失“推荐讲法”（翻转课堂教师讲解必需支撑，严禁留空或填占位符）"
+                    msg = f"{r.get('node_id')} ({qid}): 缺失“推荐讲法”（教师讲解必需支撑，严禁留空或填占位符）"
                     _limit(msg, "BUDGET_TEACH_METHOD_MISSING", "coverage-map.md")
                 if pitfall in PLACEHOLDER_WORDS:
-                    msg = f"{r.get('node_id')} ({qid}): 缺失“易错点”（翻转课堂靶向突破必需支撑，严禁留空或填占位符）"
+                    msg = f"{r.get('node_id')} ({qid}): 缺失“易错点”（靶向突破必需支撑，严禁留空或填占位符）"
                     _limit(msg, "BUDGET_PITFALL_MISSING", "coverage-map.md")
 
             # 5. 课时总时长上限 (N2 总量上限：硬约束，取消 20% 软顶豁免，修复 F5)
@@ -503,72 +564,6 @@ def check_budget_project(pdir, stage="planning"):
 
     # 7. Delivery 阶段扩展检查 (修复 F6, F7, F8)
     if stage == "delivery":
-        # 检查 classroom-plan.md 是否已生成且填充实质内容
-        # 卡 11：教案是可选交付物——require_classroom_plan=false 时不要求额外
-        # 教案，也不因缺教案阻断；true 时走“先生成后检查”（build_nodes 已先跑
-        # gen_classroom_plan.py），仅模板转换失败才停。
-        plan_path = os.path.join(pdir, "classroom-plan.md")
-        require_plan = bool(policy.get("require_classroom_plan", True))
-        if not require_plan:
-            stats["classroom_plan"] = "not-required"
-            warnings.append(
-                "未要求课堂计划（require_classroom_plan=false）：跳过 classroom-plan.md 的生成与"
-                "实质内容核验；教案属可选交付物，来源、数学与交付门禁不受影响。"
-            )
-        elif not os.path.isfile(plan_path):
-            stats["classroom_plan"] = "missing"
-            msg = "缺失 classroom-plan.md 教师讲解方案，请先运行 gen_classroom_plan.py 自动生成"
-            problems.append(msg)
-            artifact_problems.append(msg)
-            _tag(msg, "CLASSROOM_PLAN_MISSING", "classroom-plan.md")
-        else:
-            stats["classroom_plan"] = "present"
-            plan_ok = True
-            plan_errs = []
-            if hasattr(gen_classroom_plan, "check_plan_file"):
-                try:
-                    res = gen_classroom_plan.check_plan_file(plan_path)
-                    if isinstance(res, tuple):
-                        plan_ok, plan_errs = res
-                    elif isinstance(res, list):
-                        plan_ok = (len(res) == 0)
-                        plan_errs = res
-                    elif isinstance(res, bool):
-                        plan_ok = res
-                        if not plan_ok:
-                            plan_errs = ["classroom-plan.md 检查未通过"]
-                except Exception as e:
-                    plan_ok = False
-                    plan_errs = [f"调用 gen_classroom_plan.check_plan_file 失败: {e}"]
-            else:
-                try:
-                    with open(plan_path, "r", encoding="utf-8", errors="replace") as f:
-                        text = f.read()
-                    lines = text.splitlines()
-                    placeholders = []
-                    for line_idx, line in enumerate(lines, start=1):
-                        for m in re.finditer(r"_{2,}", line):
-                            placeholders.append(f"第 {line_idx} 行 '{m.group(0)}'")
-                    if placeholders:
-                        plan_ok = False
-                        detail = ", ".join(placeholders[:10])
-                        if len(placeholders) > 10:
-                            detail += f" ...等共 {len(placeholders)} 处"
-                        plan_errs.append(f"classroom-plan.md 存在未填写的占位符: {detail}")
-                    stripped = re.sub(r"\s+", "", text)
-                    if len(stripped) < 200:
-                        plan_ok = False
-                        plan_errs.append(f"classroom-plan.md 实质内容过短（去空白后 {len(stripped)} < 200 字符），缺少实质内容")
-                except Exception as e:
-                    plan_ok = False
-                    plan_errs.append(f"读取 classroom-plan.md 失败: {e}")
-
-            if not plan_ok:
-                for err in plan_errs:
-                    problems.append(err)
-                    artifact_problems.append(err)
-                    _tag(err, "CLASSROOM_PLAN_INVALID", "classroom-plan.md")
-
         # 检查 student.pdf 页数上限显式化 (修复 F8)
         pdf_path = os.path.join(pdir, "student.pdf")
         if os.path.isfile(pdf_path):
@@ -613,7 +608,7 @@ def check_budget_project(pdir, stage="planning"):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="教学预算、长链密度与翻转教案门禁 (check_budget.py)")
+    ap = argparse.ArgumentParser(description="教学预算与长链密度门禁 (check_budget.py)")
     ap.add_argument("workdir", nargs="?", default=".", help="工作区项目目录")
     ap.add_argument("--stage", choices=["planning", "delivery"], default="planning",
                     help="门禁执行阶段：planning(规划期验证) | delivery(交付期汇总)")
@@ -642,7 +637,6 @@ def main(argv=None):
             "execution_profile": stats.get("execution_profile", "legacy"),
             "pedagogy_policy": stats.get("pedagogy_policy", "strict"),
             "budget_policy": stats.get("budget_policy", "strict"),
-            "require_classroom_plan": stats.get("require_classroom_plan", True),
             "sources": stats.get("policy_sources", {}),
         },
         "input_digest": digest,

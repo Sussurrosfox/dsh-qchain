@@ -118,6 +118,40 @@
 \newlength{\fillinwidth}
 
 % -----------------------------------------------------------------------------
+% 答题留白宏的「尾随 \\ 容错」（P7；起因是 CA_11 真课件的教师版构建失败，两版共用）
+%
+% 背景：切片作者把留白写成「\ansspace{0.6cm}\\」（宏后面顺手加一个换行符）是极自然
+%   的写法。旧模板两版语义不一致：教师版 \newcommand{\ansspace}[1]{\par\vspace{0.4ex}}
+%   以 \par 收尾，紧随其后的 \\ 落在垂直模式里，TeX 立即报
+%     ! LaTeX Error: There's no line here to end.
+%   实测取证：CA_11 的真实切片当时通篇写成 \ansspace{0.5cm}\\（sec1.tex 46 处、
+%   sec2.tex 92 处），救火记录见该项目 self/.pd/patches/ansspace-linebreak-fix.json
+%   的 reason（逐字：「教师分支 \ansspace 内含 \par，切片写成 \ansspace{X}\\ 触发
+%   'There's no line here to end.'；改为 \ansspace{X}\par」），9 条 replace_literal
+%   已把尾随 \\ 全换成 \par。那是绕过模板改切片的临时补丁，本宏把它收进模板：
+%   学生版旧定义 {\vspace{#1}} 无 \par，于是同一份切片「学生版编译通过、教师版炸」
+%   （实测：把该切片改回 \ansspace{X}\\ 再编，旧 header 教师版 1 页即报此错、学生版
+%   11 页 0 错；换成本 header 后教师版 31 页 0 错、学生版 11 页 0 错，两版留白位置
+%   与页数也一致了），且两版留白位置原本也不一致。
+%
+% 方案：\pdAnsGobbleNext 在 \ansspace 展开完毕、\par 与 \vspace 都已执行之后，用
+%   \@ifnextchar 窥视下一个记号；若正好是 \\（换行符）就用它整只吞掉，\\* 的星号
+%   也一并吞掉。由此
+%       \ansspace{X}    ≡    \ansspace{X}\\
+%   在教师版与学生版下**语义完全等价**：都只在段落之后产生一次垂直留白（两版仅在
+%   高度上不同：教师版压缩为 0.4ex，学生版为学生书写高度 #1）。切片作者两种写法
+%   任写其一都能编译，推荐独占一行。
+% 注意 1：\@ifnextchar 里的 @ 必须是字母，故本宏与两分支的 \ansspace 定义都放在
+%   \makeatletter / \makeatother 之内（只影响定义时切词，不影响导言区其余部分）。
+% 注意 2：只吞一个 \\ 及其可选 *；\\[<长度>] 这种带可选参数的换行不做兼容（吞掉 \\
+%   后 [<长度>] 会按正文排出来），需要额外留白时请直接写 \ansspace{<更长高度>}。
+% -----------------------------------------------------------------------------
+\makeatletter
+\def\pdAnsGobbleNext#1{\@ifnextchar*{\pdAnsGobbleStar}{}}% #1 = 被吞掉的 \\
+\def\pdAnsGobbleStar*{}% \\* 的星号一并吞掉
+\makeatother
+
+% -----------------------------------------------------------------------------
 % 双版本环境控制宏 (Single-source Dual-output)
 % 说明: solution/teacherNote/fillin/ansspace 在两版中的行为在此处统一定义，
 %       切片文件 (sec*.tex) 只需使用同一套命令，无需关心版本差异。
@@ -217,8 +251,15 @@
     \endgroup\par\vspace{0.6ex}%
   }
 
-  % 答题留白：教师版压缩为微小行距，消除多余空白
-  \newcommand{\ansspace}[1]{\par\vspace{0.4ex}}
+  % 答题留白：教师版压缩为微小行距，消除多余空白。
+  % 语义：先 \par 收束当前段落，再产生一次 0.4ex 垂直留白；尾随 \\ 由
+  %   \pdAnsGobbleNext 吞掉（见上文「尾随 \\ 容错」），故
+  %   \ansspace{0.6cm}\\ 与 \ansspace{0.6cm} 在教师版完全等价，不再触发
+  %   "! LaTeX Error: There's no line here to end."。
+  \makeatletter
+  \newcommand{\ansspace}[1]{%
+    \par\vspace{0.4ex}\@ifnextchar\\{\pdAnsGobbleNext}{}}
+  \makeatother
 
   % 填空宏（选择题化，o m o：可选答案、必选宽度、可选选项）：
   % 教师版在下划线居中呈现醒目的加粗蓝色答案，其后以 （选项1/选项2/...）
@@ -277,8 +318,15 @@
   \specialcomment{solution}{\stepcounter{pdSolutionCount}\begingroup\def\ProcessCutFile{}}{\endgroup}
   \specialcomment{teacherNote}{\stepcounter{pdNoteCount}\begingroup\def\ProcessCutFile{}}{\endgroup}
 
-  % 答题留白：学生版产生实际书写所需的物理垂直空间
-  \newcommand{\ansspace}[1]{\vspace{#1}}
+  % 答题留白：学生版产生实际书写所需的物理垂直空间。
+  % 语义与教师版统一为「先 \par 收束段落，再 \vspace{#1} 留白」：两版都只在段落
+  %   之后产生一次留白，仅高度不同（教师版恒为 0.4ex，学生版为切片给的 #1），
+  %   因此同一份切片的留白位置在两版中一致。尾随 \\ 同样由 \pdAnsGobbleNext
+  %   吞掉，\ansspace{X}\\ 与 \ansspace{X} 等价。
+  \makeatletter
+  \newcommand{\ansspace}[1]{%
+    \par\vspace{#1}\@ifnextchar\\{\pdAnsGobbleNext}{}}
+  \makeatother
 
   % 填空宏（选择题化，o m o：可选答案、必选宽度、可选选项）：
   % 学生版仅呈现预留长度的下划线空白，其后以 （选项1/选项2/...）
@@ -295,10 +343,26 @@
   }
 \fi
 
-% 兼容别名：切片模板 sec_template.tex 使用 \ansspace（单 s）拼写，与标准答题
-% 留白宏 \anssspace（双 s）等价；此处兜底定义，避免 Undefined control sequence
-% 导致整章 PDF 编译失败（教师/学生两分支在各自分支内已定义 \anssspace）。
+% -----------------------------------------------------------------------------
+% 答题留白宏的拼写别名（三种/四种写法都可编译，语义完全一致）
+%
+% 权威定义：\ansspace{<高度>}（ans + space，双 s）—— 上面教师/学生两分支各定义
+%   一次，语义统一为「\par 收束段落 + \vspace 留白 + 吞掉尾随 \\」。
+% 别名一律转发到权威宏，故高度语义、尾随 \\ 容错与双版本行为自动一致：
+%   \anspace{<高度>}   单 s（早期切片与本仓库若干脚本注释里的写法）；
+%   \anssspace{<高度>} 三 s（旧注释把「双 s」写成 ans+ss+pace 的口误形态）；
+%   \ansace{<高度>}    scripts/check_pedagogy.py 的 RE_STUDENT_BLANK 认定的手误拼写
+%                     （该门禁已把它当学生作答空白宏，LaTeX 侧也须能编译）。
+% 用 \providecommand 而非 \newcommand：将来若真有同名命令被定义，不与之冲突。
+%
+% 历史教训（本次修正的注释与实现不一致）：旧注释声称「标准答题留白宏 \anssspace
+% （双 s）」且「教师/学生两分支在各自分支内已定义 \anssspace」——两句都不成立：
+% 两分支定义的是 \ansspace，\anssspace 从未定义过。历史切片一旦写了双 s 写法，
+% 就是 Undefined control sequence，整章 PDF 编译失败。此处按注释所述补齐兜底。
+% -----------------------------------------------------------------------------
 \providecommand{\anspace}[1]{\ansspace{#1}}
+\providecommand{\anssspace}[1]{\ansspace{#1}}
+\providecommand{\ansace}[1]{\ansspace{#1}}
 
 % 排版容差：中英混排下长行内公式易触发 Overfull \hbox。\emergencystretch 给
 % TeX 第三遍排版额外的词间伸缩额度，在不动内容的前提下把溢出段落拉回版心；
@@ -359,7 +423,7 @@
 % -----------------------------------------------------------------------------
 % 卡点自评与翻转回收宏 (\selfcheck)
 % 在长逻辑链题目（类型 B 或重点导学题）末尾放置，供学生在课前预习时自评完成度。
-% 教师在课前快速摸排圈选情况，在 classroom-plan 中统筹精讲与略讲优先级。
+% 教师在课前快速摸排圈选情况，据此统筹本节精讲与略讲优先级。
 % -----------------------------------------------------------------------------
 \ifdefined\TeacherVersion
   \newcommand{\selfcheck}{%

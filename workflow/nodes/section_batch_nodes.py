@@ -102,8 +102,15 @@ DISPATCH_CONFIG_REL = "config.yaml"
 DISPATCH_PLAN_REL = os.path.join(".pd", "dispatch-plan.json")
 #: check_dispatch 门禁的结构化报告（run_gate_script 自动追加 --json）
 DISPATCH_REPORT_REL = os.path.join(".pd", "reports", "check_dispatch.json")
-#: 前置依赖表（由主 Agent 生成，尽力而为的拓扑排序输入）
-DEPENDENCY_MAP_REL = os.path.join(".pd", "dependency-map.md")
+#: 前置依赖表（T1 dependency-planner 的产物，落在 self_dir 根，尽力而为的
+#: 拓扑排序输入）。A33：v3.4.1 及更早这里错写成 ``.pd/dependency-map.md``，
+#: 而 contracts.py:76 / mapping_nodes.T1_DEPENDENCY 的派发白名单都是根目录
+#: 的 ``dependency-map.md`` ⇒ 现网工程全部「文件不存在」→ 依赖序静默退化为
+#: expected_sections 顺序，拓扑排序从未生效（也不报错，最难查）。
+DEPENDENCY_MAP_REL = "dependency-map.md"
+#: 历史口径兜底：早期文档让主 Agent 手工放在 .pd/ 下，仍读得到（只读兜底，
+#: 新产物一律写根目录）。
+LEGACY_DEPENDENCY_MAP_REL = os.path.join(".pd", "dependency-map.md")
 
 #: 批运行摘要目录（任务21 / C12.4：单协调者写，逐 attempt 事件各自独立文件）
 DISPATCH_RUNS_REL = os.path.join(".pd", "dispatch-runs")
@@ -504,17 +511,64 @@ def _fallback_dispatch_policy(raw: Dict[str, Any],
 # 依赖表解析与 pending 排序（尽力而为，任何失败都回退 expected 顺序）
 # ---------------------------------------------------------------------------
 
-def _parse_dependency_map(self_dir: str) -> Dict[str, List[str]]:
-    """解析 <self_dir>/.pd/dependency-map.md 的前置依赖表。
+def _md_table_module():
+    """惰性导入 scripts/md_table.py（A30 竖线切分唯一真源）。
 
-    真实格式（references/production.md:59，由主 Agent 生成的 markdown 表格）：
+    与 ``_load_check_fidelity_module`` 同一范式：把插件根与 scripts/ 加入
+    ``sys.path`` 后 import，避免 workflow 包对 scripts 包产生模块级硬依赖。
+    """
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    for path in (root, os.path.join(root, "scripts")):
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    return importlib.import_module("md_table")
+
+
+def _split_dependency_row(line: str) -> List[str]:
+    r"""切分 dependency-map.md 的表格行（A30：唯一真源 md_table.split_row）。
+
+    旧实现 ``line.strip("|").split("|")``：单元格里写 LaTeX 范数 ``\|a×b\|``
+    时会多切出列、整行右移，前置节点可能被读成相邻列的文本（依赖序错乱）。
+    统一入口后 ``\|`` 规范化成单元格内 ``‖``(U+2016)，已写成 ``‖`` 的产物同样兼容。
+    解析器不可导入时退化为朴素切分——依赖表排序本就是尽力而为，不阻断主流程。
+    """
+    s = (line or "").strip()
+    if s and not s.startswith("|") and "|" in s:
+        # 保留旧实现的容错：依赖表允许「缺首列边界竖线」的简写行（`sec2 | sec1`）
+        s = "|" + s
+    try:
+        return _md_table_module().split_row(s)
+    except Exception:  # noqa: BLE001 - 解析器不可用时不阻断主流程
+        return [c.strip() for c in s.strip("|").split("|")]
+
+
+def dependency_map_rel(self_dir: str) -> str:
+    """依赖表在本工程里的实际相对路径（A33：根目录优先，.pd/ 兜底）。
+
+    两条读取点（本模块的拓扑排序、t4_review_batch_nodes 的 chapter 上下文摘要）
+    都必须用这一个函数，否则「依赖图变了但验收缓存不失效」会再犯一次同类错误。
+    两个位置都不存在时返回根目录口径的 ``dependency-map.md``（缺省标签稳定，
+    便于把「文件缺失」与「文件变了」区分开）。
+    """
+    base = self_dir or "."
+    for rel in (DEPENDENCY_MAP_REL, LEGACY_DEPENDENCY_MAP_REL):
+        if os.path.isfile(os.path.join(base, rel)):
+            return rel
+    return DEPENDENCY_MAP_REL
+
+
+def _parse_dependency_map(self_dir: str) -> Dict[str, List[str]]:
+    """解析依赖表（根目录 ``dependency-map.md``，.pd/ 老位置兜底）。
+
+    真实格式（references/production.md:59，由 T1 dependency-planner 生成的
+    markdown 表格，routes 见 mapping_nodes.T1_DEPENDENCY）：
         节点编号 | 必须先知道什么 | 学案中首次出现位置 | 是否已闭合
     典型行：``| sec2 | sec1 | 第 2 节 | 是 |``
 
     返回 ``{节点: [前置节点, ...]}``；文件缺失、读失败或任何解析异常一律
     返回 ``{}``（调用方回退 expected_sections 顺序，绝不因此崩溃）。
     """
-    path = os.path.join(self_dir or ".", DEPENDENCY_MAP_REL)
+    path = os.path.join(self_dir or ".", dependency_map_rel(self_dir))
     if not os.path.isfile(path):
         return {}
     try:
@@ -528,7 +582,8 @@ def _parse_dependency_map(self_dir: str) -> Dict[str, List[str]]:
         line = raw.strip()
         if not line or "|" not in line:
             continue
-        cells = [c.strip() for c in line.strip("|").split("|")]
+        # A30：唯一竖线切分真源（单元格内 ``\|`` → ``‖``，不再整行右移）
+        cells = _split_dependency_row(line)
         # 过滤表头与 |---|---| 分隔行
         cells = [c for c in cells if c and not re.match(r"^:?-{2,}:?$", c)]
         if len(cells) < 2:
@@ -537,15 +592,18 @@ def _parse_dependency_map(self_dir: str) -> Dict[str, List[str]]:
         if not RE_SECTION_NODE.match(node):
             continue
         prereq_text = cells[1]
+        # A33b：同一节点常有多行（一行登记一条前置；现网 dependency-map.md
+        # 里 sec2 就有 6 行，其中只有第 4 行是 sec1，其余是 PK-0x 知识卡）。
+        # 旧实现 ``deps[node] = found`` 让最后一行覆盖前面所有行 ⇒ 真正的
+        # 节间依赖（sec2 ← sec1）被后面只登记知识卡的行抹掉，即使路径修对了
+        # 拓扑序也照样退化。这里改为并集累积、保持首次出现顺序。
+        bucket = deps.setdefault(node, [])
         if not prereq_text or prereq_text in ("-", "无", "待审", "—", "－"):
-            deps.setdefault(node, [])
             continue
-        found: List[str] = []
         for token in re.split(r"[,，;；/、\s]+", prereq_text):
             token = token.strip()
-            if RE_SECTION_NODE.match(token) and token != node:
-                found.append(token)
-        deps[node] = found
+            if RE_SECTION_NODE.match(token) and token != node and token not in bucket:
+                bucket.append(token)
     return deps
 
 

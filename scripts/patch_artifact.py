@@ -168,8 +168,32 @@ def _op_append_section(ctx: dict, op: dict, files: dict) -> bytes:
     return out.encode("utf-8")
 
 
+#: A30：表格行切分的唯一真源（scripts/md_table.py），惰性导入 + 记忆化。
+_MD_SPLIT_ROW = None
+
+
+def _md_split_row():
+    """取用唯一竖线切分入口 ``md_table.split_row``（惰性导入，语义见该模块）。"""
+    global _MD_SPLIT_ROW
+    if _MD_SPLIT_ROW is None:
+        _here = os.path.dirname(os.path.abspath(__file__))
+        if _here not in sys.path:
+            sys.path.insert(0, _here)
+        from md_table import split_row as _split
+
+        _MD_SPLIT_ROW = _split
+    return _MD_SPLIT_ROW
+
+
 def _split_row(line: str) -> list[str]:
-    return [c.strip() for c in line.strip().strip("|").split("|")]
+    r"""切分表格行（A30：委托 md_table.split_row，语义与其它消费方完全一致）。
+
+    本脚本是**写入器**：旧实现 ``line.strip().strip("|").split("|")`` 在单元格含
+    LaTeX 范数 ``\|a×b\|`` 时会多切出列 → ensure_table_row 的 key_column 取到相邻
+    列的值 → 认错行 → 重复插行（比只读门禁的错位更危险，产物会累积脏行）。
+    统一入口后 ``\|`` 规范化为单元格内 ``‖``(U+2016)，已写成 ``‖`` 的产物同样兼容。
+    """
+    return _md_split_row()(line)
 
 
 def _op_ensure_table_row(ctx: dict, op: dict, files: dict) -> bytes:

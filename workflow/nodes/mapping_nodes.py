@@ -42,8 +42,8 @@ _RE_SOURCE_MAP_ROW = source_map.ROW_RE
 def _execution_policy(self_dir: str) -> Dict[str, Any]:
     """卡 11：读取执行策略（C1 字段矩阵）。
 
-    缺 execution_profile 的旧项目 → legacy 默认（pedagogy/budget=strict、
-    require_classroom_plan=True），规划提示与旧行为一字不变；faithful_fast
+    缺 execution_profile 的旧项目 → legacy 默认（pedagogy/budget=strict），
+    规划提示与旧行为一字不变；faithful_fast
     才把“四问模板/固定三节/题量区间/讲法必填”降为建议。
     """
     from .. import execution_policy as ep
@@ -522,7 +522,7 @@ def node_t1_request_coverage_plan(state: ShrinkCoursewareState) -> Dict[str, Any
         )
         teach_block = (
             "5. coverage-map.md 建议包含『推荐讲法』与『易错点』两列并实质填写"
-            "（翻转课堂教师讲解与卡点突破用）；faithful_fast 下留空只作提示、不阻断交付，"
+            "（教师讲解与卡点突破用）；faithful_fast 下留空只作提示、不阻断交付，"
             "严禁为填满这两列而改写原文；\n"
         )
         budget_block = (
@@ -537,7 +537,7 @@ def node_t1_request_coverage_plan(state: ShrinkCoursewareState) -> Dict[str, Any
             "必须配置小素数/低阶特例算例演练与充分的中间脚手架，严禁为凑 5 题上限跳过证明关键步骤；\n"
         )
         teach_block = (
-            "5. coverage-map.md 中必须包含『推荐讲法』与『易错点』两列且每行实质填写，不得留空或填占位符（此为翻转课堂教师讲解与卡点突破的必备输入）；\n"
+            "5. coverage-map.md 中必须包含『推荐讲法』与『易错点』两列且每行实质填写，不得留空或填占位符（此为教师讲解与卡点突破的必备输入）；\n"
         )
         budget_block = (
             f"6. 双向认知预算规范：teaching/classroom 模式下 core 任务总耗时受课时预算严格约束（预算 {lesson_minutes} 分钟，超标需删减次要题量）；"

@@ -22,7 +22,12 @@ F06 attempt 机制：派发前先 `start` 创建 attempt，候选写在独占目
 
 子命令（均在 <project> 下操作；task 参数可带 .tex 后缀，自动规范化）：
   init                      建立/重建清单（已有 run.json 时拒绝，先 invalidate）
-  status                    打印任务表与各状态计数
+  status [--thread-id ID] [--db F]
+                            打印任务表与各状态计数，并附检查点 thread 摘要
+                            （thread 缺省 qchain_session，与 recover/contract/
+                            explain 同款；找不到该 thread 时列出库里现有
+                            thread，定位不到库时说明原因——不抛 traceback）。
+                            只读：不解码通道值、不写任何文件
   start <task> [--input P ...] [--prompt-file F]
                             输入包就绪（ready）后派发：创建 attempt 目录、
                             快照实际输入并冻结 task.json，状态转 running
@@ -366,7 +371,7 @@ def cmd_init(pdir, args):
     return 0
 
 
-def cmd_status(pdir, run):
+def cmd_status(pdir, run, args=None):
     counts = {}
     for tid, t in run["tasks"].items():
         counts[t["status"]] = counts.get(t["status"], 0) + 1
@@ -380,6 +385,8 @@ def cmd_status(pdir, run):
             " current=attempt-%04d" % cur if cur else ""))
     print("[pdstate] 状态计数: %s" % (", ".join(
         "%s=%d" % kv for kv in sorted(counts.items())) or "无任务"))
+    if args is not None:
+        _print_checkpoint_thread(pdir, args)
     return 0
 
 
@@ -727,6 +734,94 @@ def _merge_channel_writes(db_path, thread_id):
             continue
         state[ch] = value
     return state, n_rows, n_skip
+
+
+def _checkpoint_threads(db_path):
+    """只读列出检查点库里的 thread 及各自通道写入行数。
+
+    P8 缺陷 B：``status`` 带 ``--thread-id`` 时，「这个 thread 有没有检查点」
+    必须是可读答案而不是 traceback。这里只做 ``SELECT thread_id, count(*)``，
+    不解码 value（不需要 msgpack），且沿用 _merge_channel_writes 的三层只读
+    打开顺序（immutable → mode=ro → 普通连接），零写入。
+
+    返回 (threads: dict[thread_id]=rows, error: str|None)。
+    """
+    uri_path = db_path.replace("\\", "/").replace("?", "%3f").replace("#", "%23")
+    conn = None
+    if not os.path.exists(db_path + "-wal"):
+        try:
+            conn = sqlite3.connect("file:%s?immutable=1" % uri_path, uri=True)
+            conn.execute("SELECT count(*) FROM writes").fetchone()
+        except sqlite3.Error:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            conn = None
+    if conn is None:
+        try:
+            conn = sqlite3.connect("file:%s?mode=ro" % uri_path, uri=True)
+            conn.execute("SELECT count(*) FROM writes").fetchone()
+        except sqlite3.Error:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            try:
+                conn = sqlite3.connect(db_path)  # 最后兜底（WAL 待恢复等）
+                conn.execute("SELECT count(*) FROM writes").fetchone()
+            except sqlite3.Error as exc:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                return {}, str(exc)
+    try:
+        rows = conn.execute(
+            "SELECT thread_id, count(*) FROM writes GROUP BY thread_id"
+            " ORDER BY thread_id").fetchall()
+    except sqlite3.Error as exc:
+        return {}, str(exc)
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+    return {str(tid): int(n) for tid, n in rows}, None
+
+
+def _print_checkpoint_thread(pdir, args):
+    """``status`` 的检查点摘要：找到 thread 就报行数，找不到就报「现有 thread」，
+    定位不到库就报原因——任何情形都只打印人话，绝不抛 traceback。"""
+    thread_id = (getattr(args, "thread_id", None) or "qchain_session").strip() \
+        or "qchain_session"
+    try:
+        self_dir, db_path = _locate_checkpoints(pdir, getattr(args, "db", None))
+    except _LocateError as exc:
+        print("[pdstate] [检查点] 未定位到检查点库（%s）；仅显示 run.json 摘要"
+              "（可用 --db 显式指定）" % exc)
+        return
+    except Exception as exc:  # noqa: BLE001 - 只读查询绝不允许把 traceback 抛给用户
+        print("[pdstate] [检查点] 检查点库定位异常（%s: %s）；仅显示 run.json 摘要"
+              % (type(exc).__name__, exc))
+        return
+    threads, err = _checkpoint_threads(db_path)
+    if err:
+        print("[pdstate] [检查点] 读检查点库失败（%s）；仅显示 run.json 摘要"
+              % err)
+        return
+    rows = threads.get(thread_id, 0)
+    if rows:
+        print("[pdstate] [检查点] thread=%s：%d 行通道写入（db=%s）"
+              % (thread_id, rows, db_path))
+        return
+    others = "、".join("%s(%d)" % (tid, n)
+                      for tid, n in sorted(threads.items())) or "（无）"
+    print("[pdstate] [检查点] 未找到 thread=%s 的检查点；现有 thread：%s"
+          "（用 --thread-id 指定）" % (thread_id, others))
 
 
 def cmd_contract(pdir, args):
@@ -1200,7 +1295,14 @@ def main():
     ap.add_argument("project", help="项目目录（self/）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
-    sub.add_parser("status")
+    # P8 缺陷 B：status 必须能吃下与 contract/explain 同款的 --thread-id/--db
+    # （旧实现没声明这两个参数，带上就 argparse 直接 "unrecognized arguments"
+    # 崩掉；而文档与 recover/contract/explain 都以 qchain_session 为缺省）
+    p = sub.add_parser("status")
+    p.add_argument("--thread-id", default="qchain_session",
+                   help="检查点 thread（与 recover/contract/explain 同缺省）")
+    p.add_argument("--db", default=None,
+                   help="显式指定检查点库路径（缺省按 self/项目根自动定位）")
     p = sub.add_parser("start")
     p.add_argument("task")
     p.add_argument("--input", action="append", default=[],
@@ -1317,7 +1419,7 @@ def main():
                   % (run.get("schema_version"), SCHEMA_VERSION))
             return 2
         if args.cmd == "status":
-            return cmd_status(pdir, run)
+            return cmd_status(pdir, run, args)
         if args.cmd == "start":
             return cmd_start(pdir, run, path, args)
         if args.cmd == "mark":

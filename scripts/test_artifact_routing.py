@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""test_artifact_routing.py — 卡 07：产物路由（课堂计划 / 学生 PDF 页数 / 覆盖映射）。
+r"""test_artifact_routing.py — 卡 07：产物路由（学生 PDF 页数 / 覆盖映射）。
 
-ART-01  需要课堂计划时：先确定性生成（gen_classroom_plan.py）再跑 delivery 预算检查；
-        生成失败报告转换原因并停机，不派作者、不对占位计划自环；
-        检查后仍不合格 → 只停机一次（不再二次生成）。
 ART-02  student.pdf 页数超标（teaching 严格预算）→ artifact=student.pdf、
-        target=pdf-layout、repair_kind=human，停机；不改写 classroom-plan.md。
+        target=pdf-layout、repair_kind=human，停机。
         无法确定产物目标 → unknown_target 停机，不按 category 猜文件。
 ART-03  仅覆盖预算类错误（coverage-map.md）→ 只回 coverage-planner，不重跑
         source-auditor；source-map 类问题仍回 source-auditor（来源变更正确失效）。
+
+课堂教案（翻转课堂时间表）组件已在 3.5.0 删除：delivery 预算检查不再预生成
+教案，也不再读教案；原先 ART-01 的"先确定性生成再检查"场景随组件一并移除。
 
 全部使用 fake GateRunner / ScriptRunner / 编译图 fake 节点与临时目录；
 不启动真实流水线、不派发真实 Agent、不读令牌。
 """
 
 import contextlib
-import hashlib
 import io
 import json
 import os
@@ -34,7 +33,6 @@ if PLUGIN_ROOT not in sys.path:
 from langgraph.graph import END  # noqa: E402
 
 import check_budget as cb  # noqa: E402
-import gen_classroom_plan as gcp  # noqa: E402
 import test_graph_routes as tgr  # noqa: E402
 import test_issue_routing as tir  # noqa: E402
 from workflow import edges as wf_edges  # noqa: E402
@@ -52,11 +50,6 @@ TEACHING_CFG = ("delivery_profile: teaching\nlesson_minutes: 90\n"
                 "max_student_pages: 6\n")
 
 EVENTS = []   # 全局调用时序：("script", name) / ("gates", [gate...])
-
-
-def _sha(path):
-    with open(path, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
 
 
 def _write(d, name, text):
@@ -96,15 +89,6 @@ class RecordingScriptRunner(tir.FakeScriptRunner):
         if RecordingScriptRunner.script_impl:
             return RecordingScriptRunner.script_impl(script_name, args)
         return 0, "ok", ""
-
-
-def real_gen_impl(script_name, args):
-    """真实 gen_classroom_plan.generate（进程内）。"""
-    assert script_name == "gen_classroom_plan.py"
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        code = gcp.generate(args[0])
-    return code, buf.getvalue(), ""
 
 
 def real_budget_report(self_dir):
@@ -149,86 +133,6 @@ class ArtBase(unittest.TestCase):
     def run_checks(self):
         return bn.node_t3_checks(dict(self.state))
 
-    def gen_calls(self):
-        return [i for i, e in enumerate(EVENTS) if e == ("script", "gen_classroom_plan.py")]
-
-    def budget_check_index(self):
-        for i, e in enumerate(EVENTS):
-            if e[0] == "gates" and "check_budget" in e[1]:
-                return i
-        return None
-
-
-# ---------------------------------------------------------------------------
-# ART-01
-# ---------------------------------------------------------------------------
-
-class ART01_GenerateBeforeDeliveryCheck(ArtBase):
-
-    def test_generation_runs_before_the_delivery_budget_check(self):
-        self.project()
-        patch = self.run_checks()
-        self.assertEqual(self.gen_calls(), [0], EVENTS)
-        self.assertEqual(self.budget_check_index(), 1, EVENTS)
-        self.assertEqual(patch["routing_action"], "PROCEED")
-
-    def test_missing_plan_real_generate_then_real_check_zero_agent(self):
-        """真实生成 + 真实 delivery 检查：缺失计划 → 先生成再检查通过，0 派发。"""
-        self.project()
-        RecordingScriptRunner.script_impl = real_gen_impl
-        RecordingGateRunner.budget_impl = staticmethod(real_budget_report)
-        plan = os.path.join(self.d, "classroom-plan.md")
-        self.assertFalse(os.path.exists(plan))
-        patch = self.run_checks()
-        self.assertTrue(os.path.isfile(plan))
-        self.assertEqual(patch["routing_action"], "PROCEED", patch)
-        self.assertNotEqual(patch.get("routing_action"), "REPAIR_SECTION")
-        # 调用顺序：generate(1 次) 先于 check(1 次)；之后无任何再次生成
-        kinds = [e[0] if e[0] == "script" else "check" for e in EVENTS]
-        self.assertEqual(kinds[0], "script")
-        self.assertEqual(kinds.count("script"), 1, EVENTS)
-        self.assertEqual(sum(1 for e in EVENTS if e[0] == "gates"), 1, EVENTS)
-
-    def test_generation_failure_reports_reason_without_author_or_loop(self):
-        self.project()
-        RecordingScriptRunner.script_impl = lambda n, a: (
-            1, "[gen_classroom_plan] coverage-map.md 中未解析到有效的规划节点表格", "")
-        patch = self.run_checks()
-        self.assertEqual(patch["routing_action"], "HALT")
-        self.assertEqual(patch["stage"], "HALTED")
-        self.assertIn("未解析到有效的规划节点表格", patch["error_message"])
-        self.assertNotEqual(patch["routing_action"], "REPAIR_SECTION")
-        self.assertEqual(len(self.gen_calls()), 1, EVENTS)       # 无自环
-        self.assertIsNone(self.budget_check_index(), EVENTS)    # 不拿占位计划去检查
-        self.assertEqual(wf_edges.route_after_checks(dict(self.state, **patch)), END)
-
-    def test_plan_still_invalid_after_generation_halts_once_no_second_generation(self):
-        self.project()
-        bud = tir.raw_issue_report(
-            "check_budget", "classroom-plan.md 存在未填写的占位符: 第 3 行 '____'",
-            category="artifact")
-        bud["raw_report"]["category"] = "artifact"
-        bud["raw_report"]["issues"][0].update(
-            code="CLASSROOM_PLAN_INVALID", artifact="classroom-plan.md")
-        tir.FakeGateRunner.overrides = {"check_budget": bud}
-        patch = self.run_checks()
-        self.assertEqual(patch["routing_action"], "HALT")
-        self.assertEqual(patch["repair_target"], "classroom-plan.md")
-        self.assertEqual(len(self.gen_calls()), 1, EVENTS)       # 只在检查前生成一次
-        self.assertEqual(self.gen_calls()[0], 0, EVENTS)
-
-    def test_plan_issue_codes_route_to_deterministic_plan_target(self):
-        for code in ("CLASSROOM_PLAN_MISSING", "CLASSROOM_PLAN_INVALID"):
-            with self.subTest(code=code):
-                issue = iss.normalize_issue(
-                    {"severity": "error", "code": code,
-                     "artifact": "classroom-plan.md", "message": "x"},
-                    gate="check_budget", report_category="artifact")
-                self.assertEqual((issue["repair_kind"], issue["repair_target"],
-                                  issue["artifact"]),
-                                 ("deterministic", "classroom-plan.md",
-                                  "classroom-plan.md"))
-
 
 # ---------------------------------------------------------------------------
 # ART-02
@@ -238,7 +142,6 @@ class ART02_StrictPdfOverflowRoutesToPdfLayout(ArtBase):
 
     def make_overflow_project(self):
         self.project()
-        gcp.generate(self.d)                      # 计划已存在且合格
         with open(os.path.join(self.d, "student.pdf"), "wb") as f:
             f.write(b"%PDF-stub")
         p = mock.patch.object(cb, "count_pdf_pages", return_value=7)
@@ -273,26 +176,22 @@ class ART02_StrictPdfOverflowRoutesToPdfLayout(ArtBase):
         d = iss.decide_route([issue])
         self.assertEqual((d["action"], d["dispatch_agent"]), ("HALT", False))
 
-    def test_node_halts_with_pdf_layout_target_and_never_touches_plan(self):
+    def test_node_halts_with_pdf_layout_target_without_any_generation(self):
         self.make_overflow_project()
-        RecordingScriptRunner.script_impl = real_gen_impl
         RecordingGateRunner.budget_impl = staticmethod(real_budget_report)
-        plan = os.path.join(self.d, "classroom-plan.md")
-        before = _sha(plan)
         patch = self.run_checks()
         self.assertEqual(patch["routing_action"], "HALT")
         self.assertEqual(patch["repair_target"], "pdf-layout")
         self.assertIn("student.pdf", patch["error_message"])
         self.assertNotIn("课堂计划", patch["error_message"])
-        self.assertEqual(_sha(plan), before)                    # 计划未被改写
-        # 时序：只在检查前生成 1 次；溢出后无再次生成 / 无重复检查
-        kinds = [e[0] for e in EVENTS]
-        self.assertEqual(kinds, ["script", "gates"], EVENTS)
+        # 时序：只跑门禁，没有任何脚本预生成（教案组件已删除）
+        self.assertEqual([e[0] for e in EVENTS], ["gates"], EVENTS)
+        self.assertFalse(RecordingScriptRunner.scripts)
         self.assertTrue(os.path.isfile(os.path.join(self.d, "student.pdf")))
         self.assertEqual(wf_edges.route_after_checks(dict(self.state, **patch)), END)
 
     def test_node_pdf_overflow_without_code_message_only_still_pdf_layout(self):
-        """兼容旧报告（无 code/artifact 字段）：按页数消息精确识别，不按 category 猜计划。"""
+        """兼容旧报告（无 code/artifact 字段）：按页数消息精确识别，不按 category 猜文件。"""
         self.project()
         bud = tir.rep("check_budget", "REJECT", raw={"category": "artifact", "issues": [
             {"severity": "error",
@@ -302,10 +201,10 @@ class ART02_StrictPdfOverflowRoutesToPdfLayout(ArtBase):
         patch = self.run_checks()
         self.assertEqual((patch["routing_action"], patch["repair_target"]),
                          ("HALT", "pdf-layout"))
-        self.assertEqual([e[0] for e in EVENTS], ["script", "gates"], EVENTS)
+        self.assertEqual([e[0] for e in EVENTS], ["gates"], EVENTS)
 
     def test_unknown_artifact_target_halts_as_unknown_target(self):
-        self.project(coverage=False)                  # 无 coverage-map：不会预生成
+        self.project(coverage=False)
         bud = tir.rep("check_budget", "REJECT", raw={"category": "artifact", "issues": [
             {"severity": "error", "artifact": "weird.bin", "message": "产物异常"}]},
             category="artifact")
@@ -316,9 +215,9 @@ class ART02_StrictPdfOverflowRoutesToPdfLayout(ArtBase):
         patch = self.run_checks()
         self.assertEqual(patch["routing_action"], "HALT")
         self.assertIn("unknown_target", patch["error_message"])
-        self.assertEqual(self.gen_calls(), [], EVENTS)            # 不按类别猜生成计划
+        self.assertFalse(RecordingScriptRunner.scripts)          # 不按类别猜生成动作
 
-    def test_category_artifact_no_longer_maps_to_classroom_plan(self):
+    def test_artifact_category_is_not_globally_mapped_to_a_file(self):
         self.assertNotIn("artifact", iss.CATEGORY_ROUTES)
 
 

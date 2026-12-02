@@ -131,7 +131,7 @@ def _halt_patch(gate_patch: Dict[str, Any], history: List[str], label: str,
         **gate_patch,
         "stage": "HALTED",
         "routing_action": "HALT",
-        # 卡 07：HALT 也如实带出“真正的问题产物”（pdf-layout / classroom-plan.md /
+        # 卡 07：HALT 也如实带出“真正的问题产物”（pdf-layout /
         # unknown_target），供人工与证据使用；HALT 一律由 stage 终止图，不据此派发。
         "repair_target": repair_target,
         "error_message": f"{label}: {reason}",
@@ -181,73 +181,11 @@ def _routed_failure(gate_patch: Dict[str, Any], history: List[str], gate: str,
     }
 
 
-def _require_classroom_plan(self_dir: str,
-                            execution_config: Optional[Dict[str, Any]] = None) -> bool:
-    """卡 11：课堂计划是否必需（教案是可选交付物）。
-
-    F3（冻结优先）：checkpoint 里的 ``execution_config`` 是 Phase 0 冻结值，
-    优先级高于当前 config.yaml——否则把 YAML 改一行就能让已开始的会话不再
-    要求课堂计划。旧检查点（无冻结块）仍按 YAML/legacy 默认判定。
-    缺 execution_profile 的旧项目 → legacy 默认（要求教案）；faithful_fast 默认
-    不要求，此时既不预生成也不因缺教案阻断，来源/数学门禁照旧。
-    """
-    from .. import execution_policy as ep
-    frozen = execution_config if isinstance(execution_config, dict) else {}
-    if frozen.get("require_classroom_plan") is not None:
-        try:
-            return ep.normalize_bool(frozen["require_classroom_plan"],
-                                     "require_classroom_plan")
-        except Exception:
-            return True
-    try:
-        values = ep.read_execution_overrides(os.path.join(self_dir, "config.yaml")) or {}
-    except Exception:
-        return True
-    if values.get("require_classroom_plan") is not None:
-        try:
-            return ep.normalize_bool(values["require_classroom_plan"],
-                                     "require_classroom_plan")
-        except Exception:
-            return True
-    profile = ep.resolve_profile(values.get("execution_profile"))
-    defaults = (ep.EXECUTION_DEFAULTS if profile == ep.FAST_PROFILE
-                else ep.LEGACY_EXECUTION_DEFAULTS)
-    return bool(defaults.get("require_classroom_plan", True))
-
-
-def _pregenerate_classroom_plan(self_dir: str, history: List[str],
-                                execution_config: Optional[Dict[str, Any]] = None
-                                ) -> Optional[Dict[str, Any]]:
-    """卡 07（ART-01）：delivery 预算检查之前先确定性生成课堂计划。
-
-    只有存在 coverage-map.md（生成输入）时才生成；生成由 gen_classroom_plan.py 完成
-    （人手改过的计划它会保护不覆盖）。生成失败 → 返回 HALT patch，报告转换原因，
-    不拿占位/缺失的计划去检查，也不派作者、不自环。成功或无需生成 → None。
-
-    卡 11：require_classroom_plan=false 时教案非必需——不生成、不检查、不阻断。
-    """
-    if not _require_classroom_plan(self_dir, execution_config):
-        history.append("T3: require_classroom_plan=false，课堂计划为可选交付物，"
-                       "不预生成也不检查")
-        return None
-    if not os.path.isfile(os.path.join(self_dir, "coverage-map.md")):
-        return None
-    code, out, err = ScriptRunner(self_dir).run_script("gen_classroom_plan.py", [self_dir])
-    if code == 0:
-        history.append("T3: 检查前确定性生成课堂计划 gen_classroom_plan.py (exit 0)，不派 Agent")
-        return None
-    detail = " ".join(str(x).strip() for x in (out, err) if x and str(x).strip())
-    return _halt_patch({}, history, "课堂计划生成",
-                       f"gen_classroom_plan.py 转换失败 (exit {code}): {detail[:300] or '无输出'}",
-                       repair_target="classroom-plan.md")
-
-
 def _halt_artifact_failure(gate_patch: Dict[str, Any], history: List[str],
                            bud_report: Dict[str, Any]) -> Dict[str, Any]:
     """卡 07（ART-02）：artifact 类预算失败按“码 + 产物”精确路由，一律 HALT。
 
-    * 学生 PDF 页数超标 → target=pdf-layout（人工版式问题），绝不改写课堂计划；
-    * 课堂计划检查前已确定性生成，仍不合格 → target=classroom-plan.md，不再二次生成；
+    * 学生 PDF 页数超标 → target=pdf-layout（人工版式问题），绝不改写正文章节；
     * 定位不到产物 → unknown_target，不按类别猜文件。
     """
     decision = issues_mod.route_gate_report(bud_report, "check_budget")
@@ -394,12 +332,7 @@ def node_t3_checks(state: ShrinkCoursewareState) -> Dict[str, Any]:
     # 级联判定顺序保持 pedagogy → numbering → dialogue → scope → fidelity
     # → semantic → provenance → budget；XeLaTeX 编译与版本比对仍在后续
     # 节点走子进程（进程不内联编译器）。
-    # 卡 07：delivery 预算检查需要课堂计划，先确定性生成再检查（不是检查失败后补救）。
-    gen_halt = _pregenerate_classroom_plan(
-        self_dir, history, state.get("execution_config"))
-    if gen_halt is not None:
-        return gen_halt
-
+    # 卡 07：delivery 预算检查只读核验 coverage-map 与页数，不再预生成教案。
     gate_phase = _fast_gate_phase(state)
     fast_prebuild = gate_phase == "prebuild"
 
@@ -691,7 +624,7 @@ def node_t3_checks(state: ShrinkCoursewareState) -> Dict[str, Any]:
             "history": history
         }
 
-    # 6. Budget & classroom plan delivery gate (教学预算与翻转教案完备性门禁)
+    # 6. Budget delivery gate (教学预算与页数交付门禁)
     bud_report = reports["check_budget"]
     history.append(f"T3: check_budget (delivery) 状态: {bud_report['status']} (退出 {bud_report['exit_code']})")
 
@@ -771,7 +704,7 @@ def node_t3_checks(state: ShrinkCoursewareState) -> Dict[str, Any]:
                 "stage": "REPAIR_LOOP",
                 "routing_action": "REPLAN",
                 "repair_target": "coverage-map.md",
-                "repair_reason": f"教学预算或翻转教案检查未通过 (fallback): {bud_report['status']}",
+                "repair_reason": f"教学预算检查未通过 (fallback): {bud_report['status']}",
                 "history": history
             }
 

@@ -927,6 +927,9 @@ export function buildDispatchPrompt(request, envIn) {
       ['.pd', 'approvals.json'],
       ['.pd', 'review', 'manifest.json'],
       ['.pd', 'review', 'smoke', 'smoke-manifest.json'],
+      // 2026-12-02 视觉能力优先：machine-check 是确定性像素佐证，human-review 只有
+      // 在「读图工具确实报 does not declare image input」时才是过目等价证据。
+      // 两份都内嵌（验收员据能力自行取舍），PNG 本身无法内嵌，另以路径清单交底。
       ['.pd', 'review', 'smoke', 'human-review.json'],
       ['.pd', 'review', 'smoke', 'machine-check.json'],
     ];
@@ -936,6 +939,17 @@ export function buildDispatchPrompt(request, envIn) {
       if (!t) continue;
       packParts.push(`### ${segs.join('/')}（${t.length} 字符）\n\`\`\`json\n${t}\n\`\`\``);
       packMeta.push({ path: segs.join('/'), chars: t.length });
+    }
+    // 冒烟 PNG 路径清单：图像输入优先的验收员要能自己 read_image 逐张判定，
+    // 二进制不能内嵌，就把确切路径交底（排序固定，保证提示词稳定）。
+    let smokePngs = [];
+    try {
+      smokePngs = fs.readdirSync(path.join(selfDir, '.pd', 'review', 'smoke'))
+        .filter((f) => /\.png$/i.test(f)).sort();
+    } catch { smokePngs = []; }
+    if (smokePngs.length) {
+      packParts.push(`### 冒烟 PNG 路径（供 read_image 逐张判定，PNG 二进制不内嵌）\n`
+        + smokePngs.map((f) => `.pd/review/smoke/${f}`).join('\n'));
     }
     const pagesTxt = readIfFile(fs, path.join(selfDir, '.pd', 'review', 'student-pages.txt'));
     if (pagesTxt) {
@@ -949,9 +963,14 @@ export function buildDispatchPrompt(request, envIn) {
     }
     if (packParts.length) {
       reviewPack = `\n## 审读包与预算证据（验收 DoD 可核对输入，已全文内嵌，禁止再读文件）\n`
-        + `下列文件即为验收契约提到的 .pd/review/ 审读包、冒烟证据、批准台账与预算报告的全部可核对内容；`
-        + `渲染冒烟 DoD（含无视觉模型环境条款）与预算核对（estimate.json/check_budget.json）`
-        + `均以此为唯一依据，不得以「载荷未含」判 missing-evidence。`
+        + `下列文件即为验收契约提到的 .pd/review/ 审读包、冒烟证据（含冒烟 PNG 路径清单）、`
+        + `批准台账与预算报告。渲染冒烟 DoD 的判定依据：**有图像输入能力时，由你自己用 `
+        + `\`read_image\`（参数 \`file_path\`）逐张打开上述 PNG 判定**，`
+        + `\`.pd/review/smoke/machine-check.json\`（确定性像素分析）只作佐证；`
+        + `仅当读图工具报 \`does not declare image input\` 时，才以 `
+        + `\`.pd/review/smoke/human-review.json\`（真人目视复核记录，Agent 不得代填）`
+        + `+ machine-check.json 双通道为过目等价证据。预算核对以 estimate.json/check_budget.json`
+        + `为唯一依据。上述文件与 PNG 均不得以「载荷未含」判 missing-evidence。`
         + `\n关于桥接/扩写：\`.pd/approvals.json\` 里 status=active 的条目就是真人已批准的登记，`
         + `source-map 中 action=BRIDGE/EXTEND（或 status=BRIDGED/PENDING_APPROVAL）的节点凡能在该台账中找到`
         + `同 scope（或 scope 为空表示全项目）的 active 批准，即为合规，不得再判 bridge-approval-unverified；`
@@ -961,7 +980,7 @@ export function buildDispatchPrompt(request, envIn) {
 
   // ---- coverage-map 表头 schema 硬约束 ----
   // T1_COVERAGE 派发单的 instruction 只要求登记 source_ids/action/new_objects/
-  // reason，未给出 check_budget → gen_classroom_plan.parse_coverage_map 能解析的
+  // reason，未给出 check_budget → coverage_map.parse_coverage_map 能解析的
   // 表头；子 Agent 自造格式（首个命中表是节级总览表，列名无 原文节点/node）导致
   // rows=[] 被 REJECT（"coverage-map.md 表格为空或格式未包含有效节点"）。
   // 这里对产出 coverage-map.md 的派发统一追加规范表头与排列要求。

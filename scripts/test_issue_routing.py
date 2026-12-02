@@ -435,37 +435,6 @@ class ROUTE03_NoAgentForReviewInfoAndMechanical(NodeBase):
         patch = bn.node_t3_compare(dict(self.state))
         self.assertEqual(patch["routing_action"], "HALT")
 
-    def test_classroom_plan_missing_is_deterministic_generation_not_author(self):
-        bud = rep("check_budget", "REJECT", raw={"category": "artifact", "issues": [
-            {"severity": "error", "message": "classroom-plan.md 缺失"}]},
-            issues=[{"category": "UNKNOWN", "severity": "error",
-                     "message": "classroom-plan.md 缺失"}], category="artifact")
-        issue = iss.normalize_report(bud, "check_budget")[0]
-        self.assertEqual((issue["repair_kind"], issue["repair_target"]),
-                         ("deterministic", "classroom-plan.md"))
-        d = iss.decide_route([issue])
-        self.assertFalse(d["dispatch_agent"])
-        self.assertEqual(d["repair_target"], "classroom-plan.md")
-
-        # 节点层（卡 07：生成发生在检查之前而非失败之后）：有 coverage-map.md
-        # 就先确定性生成，再做预算检查（生成后检查通过）；不派作者
-        with open(os.path.join(self.d, "coverage-map.md"), "w", encoding="utf-8") as f:
-            f.write("| 原文节点 |\n|---|\n| n1 |\n")
-        patch = bn.node_t3_checks(dict(self.state))
-        self.assertIn("gen_classroom_plan.py", FakeScriptRunner.scripts)
-        self.assertEqual(patch["routing_action"], "PROCEED")
-
-    def test_classroom_plan_still_missing_after_generation_halts(self):
-        bud = rep("check_budget", "REJECT", raw={"category": "artifact", "issues": [
-            {"severity": "error", "message": "classroom-plan.md 缺失"}]},
-            category="artifact")
-        with open(os.path.join(self.d, "coverage-map.md"), "w", encoding="utf-8") as f:
-            f.write("| 原文节点 |\n|---|\n| n1 |\n")
-        patch = self.checks(check_budget=bud)
-        self.assertIn("gen_classroom_plan.py", FakeScriptRunner.scripts)
-        self.assertEqual(patch["routing_action"], "HALT")
-        self.assertEqual(patch["repair_target"], "classroom-plan.md")
-
     def test_coverage_budget_still_replans_coverage_map(self):
         bud = rep("check_budget", "REJECT", raw={"category": "coverage", "issues": [
             {"severity": "error", "message": "覆盖映射不全"}]}, category="coverage")

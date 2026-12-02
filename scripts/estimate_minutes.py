@@ -84,6 +84,27 @@ def is_dialogue_enabled_for_sec(section_name, cfg):
     return False
 
 
+def _split_row(line):
+    r"""按**未转义**竖线切分 Markdown 表格行（单一真源：复用 coverage_map）。
+
+    历史实现是 ``[c.strip() for c in line.split("|")[1:-1]]``：单元格里写 LaTeX
+    范数 ``\|a×b\|`` / ``\|r'(t)\|`` 时，竖线被当成列分隔符、整行右移，carrier_qid
+    列于是读到相邻的 delivery_role 值（实测读出 "core"），check_budget 便误报
+    「qid 'core' 未精确匹配，顺序兜底到第 1 道题」并把流水线误判 REPLAN。
+
+    现改为复用 :func:`coverage_map.split_coverage_row`：单元格内 ``\|``
+    规范化为 ``‖``(U+2016)，已经写成 ``‖`` 的产物同样兼容，其余写法逐字段与旧
+    实现保持一致（列数、carrier_qid、分钟数均不变）。
+
+    这里用**函数内局部 import**：check_budget 会在模块顶部 import estimate_minutes，
+    顶层再 import coverage_map 虽然只牵入 md_table（零依赖），但保持局部导入可
+    让本模块在只做结构估算时不必加载表格解析，成本更低。
+    """
+    from coverage_map import split_coverage_row
+
+    return split_coverage_row(line)
+
+
 def parse_coverage_map(coverage_path):
     """解析 coverage-map.md 的 Markdown 表格，提取每行任务信息。"""
     if not os.path.isfile(coverage_path):
@@ -103,7 +124,7 @@ def parse_coverage_map(coverage_path):
             or "planned_minutes" in s.lower()
         ):
             header_idx = i
-            col_names = [c.strip() for c in s.split("|")[1:-1]]
+            col_names = _split_row(s)
             break
 
     if header_idx == -1 or not col_names:
@@ -144,7 +165,7 @@ def parse_coverage_map(coverage_path):
             if rows:
                 break
             continue
-        cells = [c.strip() for c in s.split("|")[1:-1]]
+        cells = _split_row(s)
         if not cells or all(
             c.replace("-", "").replace(":", "") == "" for c in cells
         ):

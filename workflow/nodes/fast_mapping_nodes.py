@@ -23,9 +23,11 @@ faithful_fast 图把它们压成**一次** `T1_UNIFIED_PLAN` 派发：一个 age
 legacy 三轮的 request/await/cache 代码保持原样，供旧图与回退使用。
 """
 
+import importlib
 import os
 import re
 import shutil
+import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -105,12 +107,36 @@ def _is_separator(cells: List[str]) -> bool:
 
 
 def _split_row(line: str) -> List[str]:
-    body = line.strip()
-    if body.startswith("|"):
-        body = body[1:]
-    if body.endswith("|"):
-        body = body[:-1]
-    return [c.strip() for c in body.split("|")]
+    r"""切分 Markdown 表格行（A30：唯一真源 scripts/md_table.py）。
+
+    旧实现 ``body.split("|")``：单元格里写 LaTeX 范数 ``\|a×b\|`` 时会多切出列，
+    整行右移 → 映射表把相邻列的内容读成 source_ids/action，静默产出错映射。
+    现惰性导入 ``md_table.split_row``（``\|`` → 单元格内 ``‖``(U+2016)，
+    已写成 ``‖`` 的产物同样兼容）。workflow 包**不**对 scripts 做模块级硬依赖。
+    """
+    try:
+        return _md_table_module().split_row(line)
+    except Exception:  # noqa: BLE001 - 解析器不可用时退化为朴素切分，不阻断主流程
+        body = line.strip()
+        if body.startswith("|"):
+            body = body[1:]
+        if body.endswith("|"):
+            body = body[:-1]
+        return [c.strip() for c in body.split("|")]
+
+
+def _md_table_module():
+    """惰性导入 scripts/md_table.py（A30 竖线切分唯一真源）。
+
+    与 mapping_nodes._load_inventory_module / section_batch_nodes.
+    _load_check_fidelity_module 同一范式：把插件根与 scripts/ 加入 sys.path 后
+    import，避免 workflow 包对 scripts 包产生模块级硬依赖。
+    """
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    for path in (root, os.path.join(root, "scripts")):
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    return importlib.import_module("md_table")
 
 
 def _table_rows(text: str, *, header_hint: str) -> Tuple[Optional[List[str]],

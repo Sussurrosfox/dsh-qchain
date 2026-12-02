@@ -30,7 +30,7 @@
    - `pdstate.py`：运行契约、独占 attempt、原子提升；
    - `shuffle_options.py`：选择题选项随机打乱（确定性/幂等，防“所有答案都是 A”）；
    - `estimate_minutes.py` & `check_budget.py`：确定性结构耗时估算引擎（基于切片小问与填空）与课时预算刚性硬约束（取消 20% 软顶豁免）；
-   - `gen_classroom_plan.py`：教案门禁纯只读体检（`--check`），检测教案占位符残留，绝不破坏性覆盖教师手改教案；
+   - `coverage_map.py`：coverage-map.md 规划表格的唯一解析入口（预算门禁与分钟估算共用，行字典契约稳定）；
    - `check_numbering.py` & `check_dialogue.py`：结构合规与防泄露硬门禁；
    - `check_fidelity.py`（1.1）：来源忠实性门禁——升级后新增**资产守恒对账**：核对源文档图/表/TikZ/公式环境数量与切片保留数量，gap 清单非空或缺失即拦截；
    - `build.py`：XeLaTeX 双遍编译与排版告警校验（编译前先校验打乱机制生效）；
@@ -124,7 +124,7 @@ agent_dispatch:
 - `teaching` / `classroom`（课堂教学模式）：保留课时时间预算刚性上限约束（默认 90 分钟，公式 `opening + closing + buffer + core + support_inclass <= lesson_minutes`，取消 20% 软顶豁免）。课时预算采用确定性结构估算（由 `scripts/estimate_minutes.py` 基于小问台阶与填空动作自动计算，非人工编数自报），真人确认的时长与配置落盘为 `.pd/confirmed-spec.json`（带有 SHA-256 签名），在门禁与交付脚本间实现双向防篡改对账。
 
 **门禁工具说明 (`qchain_gate`)**：
-- `classroom_plan` 门禁为严格只读体检模式（`gen_classroom_plan.py --check`），扫描检测教案 Markdown 中的未替换占位符残留（如 `______`），检测到残留即阻断，不再擅自改写工作区或覆盖教师手改教案。
+- `budget` 门禁是**严格只读体检**：核验 coverage-map 的任务/讲法/易错点/课时预算与学生版页数上限，从不改写工作区；
 - `shuffle` 走 `--verify` 只读核对；`delivery` 走 `--dry-run` 只检查不发布；`compare` 走 `--diagnostic` 诊断模式。
 
 **安全语义（v3.1 加固）**：

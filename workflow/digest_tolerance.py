@@ -39,10 +39,6 @@ ACCEPTANCE_STAMPED_KEYS = (
     "reuse_binding",            # scope 级复用证据
 )
 
-#: classroom-plan.md 的生成标记（gen_classroom_plan 落盘时写入）。
-_GENERATED_MARKER_RE = r"<!--\s*generated-by:\s*gen_classroom_plan\s+v\d+\s+digest=([0-9a-fA-F]+)\s*-->"
-
-
 def load_shuffle_edges(self_dir: str) -> Dict[str, List[str]]:
     """打乱血缘台账 → ``{before_sha: [after_sha, …]}``（缺失/畸形返回 {}）。"""
     if not self_dir:
@@ -125,37 +121,13 @@ def acceptance_stripped_match(ev_sha: str, abs_path: str) -> bool:
         return False
 
 
-def generated_marker_match(abs_path: str) -> bool:
-    """``classroom-plan.md``：文件内 generated-by 标记里的 digest 是否对得上正文。
-
-    引擎（gen_classroom_plan）在正文后追加一行带 digest 的生成标记；把标记
-    剥掉后重算 sha256，与标记里记录的 digest 相等 → 说明正文没被手改。
-    """
-    if not abs_path or not os.path.isfile(abs_path):
-        return False
-    import re
-    try:
-        with open(abs_path, "r", encoding="utf-8-sig") as f:
-            content = f.read()
-        match = re.search(_GENERATED_MARKER_RE, content)
-        if not match:
-            return False
-        recorded = match.group(1).lower()
-        body = content[:match.start()] + content[match.end():]
-        actual = hashlib.sha256(
-            body.replace("\r\n", "\n").encode("utf-8")).hexdigest().lower()
-        return recorded == actual
-    except OSError:
-        return False
-
-
 def digest_match(ev_sha: Optional[str], disk_sha: Optional[str], rel: str = "",
                  self_dir: str = "",
                  shuffle_edges: Optional[Dict[str, List[str]]] = None) -> bool:
     """证据摘要 vs 盘面摘要是否「允许地一致」。
 
-    四条路径：字面相等 / 打乱血缘可达 / 验收记录剥离盖章 / classroom-plan
-    生成标记自洽。``shuffle_edges`` 可外部预加载（批量对账时避免反复读台账）。
+    三条路径：字面相等 / 打乱血缘可达 / 验收记录剥离盖章。
+    ``shuffle_edges`` 可外部预加载（批量对账时避免反复读台账）。
     """
     if not ev_sha or not disk_sha:
         return False
@@ -170,8 +142,5 @@ def digest_match(ev_sha: Optional[str], disk_sha: Optional[str], rel: str = "",
         abs_path = os.path.join(self_dir, norm_rel) if norm_rel else ""
         if norm_rel.startswith(".pd/acceptance/") and norm_rel.endswith(".json"):
             if acceptance_stripped_match(ev_sha, abs_path):
-                return True
-        if norm_rel == "classroom-plan.md":
-            if generated_marker_match(abs_path):
                 return True
     return False

@@ -158,7 +158,7 @@ $$ \text{est\_minutes} = \text{base\_reading} + 2 \times \text{sub\_items} + 1 \
    - 契约文件：`references/contracts/confirmed_spec_schema.json`
    - 产物：`.pd/confirmed-spec.json`
    - 规范：Phase 0 人机交互时，真人确认的课时与模式参数（`delivery_profile`, `lesson_minutes`, `core_task_limit`, `max_student_pages` 等）落盘并生成带有 `spec_digest`（SHA-256 哈希签名）与 `phase0_token_digest` 的确认规约。
-   - **双向防篡改对账**：门禁脚本（`scripts/check_budget.py`、`scripts/gen_classroom_plan.py`）与交付脚本（`scripts/deliver.py`）双向核验 `.pd/confirmed-spec.json` 的 SHA-256 签名，防止 Agent 擅自篡改真人确认的课时上限与规则。
+   - **双向防篡改对账**：门禁脚本（`scripts/check_budget.py`）与交付脚本（`scripts/deliver.py`）双向核验 `.pd/confirmed-spec.json` 的 SHA-256 签名，防止 Agent 擅自篡改真人确认的课时上限与规则。
 
 ---
 
@@ -392,7 +392,6 @@ T4 的五节验收各自只看**本片**，跨切片的矛盾长期无人负责�
 ```bash
 python scripts/estimate_minutes.py self/          # 确定性结构耗时估算（生成 .pd/reports/estimate.json）
 python scripts/check_budget.py self/              # 课时预算硬约束校验（生成 .pd/reports/check_budget.json）
-python scripts/gen_classroom_plan.py self/ --check # 教案门禁只读体检（检查占位符残留，不覆盖手改教案）
 python scripts/check_numbering.py self/          # 装配完整性 + 题链结构 + 逐题身份与答案关联
 python scripts/check_dialogue.py self/           # 对话层结构与泄露（未启用对话层时自动放行）
 python scripts/build.py self/                    # XeLaTeX 双遍编译 + 日志告警验收 + 双版 SUMMARY 核对

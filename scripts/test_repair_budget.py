@@ -626,7 +626,12 @@ class REPAIR06_TransactionalBudget(LoopBase):
         with mock.patch.object(repair_nodes, "run_dispatch",
                                self._no_change_dispatch()):
             p2 = repair_nodes.node_repair_await(self.state)
-        self.assertEqual(p2["stage"], "HALTED", "真空置仍按 no-change 停机")
+        self.assertEqual(
+            p2["stage"], "T3_CHECKS_PENDING",
+            "A27：真空置退款后直接重跑门禁，不再要人工 retry_gate")
+        self.assertEqual(p2["routing_action"], "PROCEED")
+        self.assertIsNone(p2.get("error_message"))
+        self.assertIsNone(p2.get("halt_payload"))
         entry = p2["repair_attempt_log"][0]
         self.assertEqual(entry["status"], rb.ATTEMPT_VOIDED)
         self.assertTrue(entry["voided"])
@@ -652,7 +657,8 @@ class REPAIR06_TransactionalBudget(LoopBase):
         with mock.patch.object(repair_nodes, "run_dispatch",
                                self._no_change_dispatch()):
             p2 = repair_nodes.node_repair_await(self.state)
-        self.assertEqual(p2["stage"], "HALTED")
+        self.assertEqual(p2["stage"], "T3_CHECKS_PENDING",
+                         "A27：真真空置同样自动回门禁，不必人工解熔断")
         self.assertEqual(p2["repair_attempt_log"][0]["void_reason"],
                          rb.VOID_NO_CHANGE_TRUE,
                          "target ∈ 引用集 → TRUE no-change（WP-13 守卫镜像）")

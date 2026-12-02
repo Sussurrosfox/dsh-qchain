@@ -7,7 +7,6 @@ r"""frozen_policy.py — 门禁侧读取**已冻结**执行策略的唯一入口
 **当前** ``config.yaml``。于是把 config.yaml 从 strict 改成 advisory 之后：
 
   * 已经开始的会话策略被静默放宽（strict → advisory）；
-  * ``require_classroom_plan: true → false`` 让课堂计划不再必需；
   * ``repair_max_per_scope`` 被改小/改大，返修预算跟着漂。
 
 修复原则（P-4 冻结优先）：**冻结值 > 当前 config.yaml > 工程默认**。
@@ -27,7 +26,6 @@ CONTRACT_REL = os.path.join(".pd", "intent-contract.json")
 FROZEN_POLICY_KEYS = (
     "pedagogy_policy",
     "budget_policy",
-    "require_classroom_plan",
     "repair_max_per_scope",
     "repair_max_total",
 )

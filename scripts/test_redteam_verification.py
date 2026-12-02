@@ -8,8 +8,7 @@ test_redteam_verification.py — 对 qchain 修复工程进行攻击性红队回
 - ATTACK-3 (F2-B): 篡改 config.yaml 将 delivery_profile 由 teaching 降级为 self_study，验证被拦截；
 - ATTACK-4 (F3/F4): 攻击者将 core 任务改标为 support，验证 support 课内耗时被预算公式计入且无法豁免；
 - ATTACK-5 (F5): 攻击者在 coverage-map.md 中故意自报 planned_minutes=1，验证被结构估算引擎覆盖；
-- ATTACK-6 (F6): 运行 gen_classroom_plan.py --check，验证为纯只读模式且绝不破坏教师手改教案；
-- ATTACK-7 (F7): 教案包含占位符时运行 --check，验证被成功拦截；
+- ATTACK-6/F6、ATTACK-7/F7（教案 --check 只读与占位符拦截）随课堂教案组件在 3.5.0 一并删除；
 - ATTACK-8 (F10): Phase 0 断点通过后，验证令牌文件已被物理销毁无法重放；
 - ATTACK-9 (F9): 验证 check_budget 报告输出结构化 category 字段。
 """
@@ -28,7 +27,6 @@ sys.path.insert(0, ENGINE_ROOT)
 import gen_config
 import setup_self
 import check_budget
-import gen_classroom_plan
 import estimate_minutes
 from workflow.nodes import human_nodes, init_nodes
 
@@ -231,41 +229,6 @@ class TestRedteamAttacks(unittest.TestCase):
         self.assertEqual(task["est_minutes"], 15.0, "F5 失败: 结构估算未能覆盖自报的 1 分钟！")
         self.assertEqual(task["source"], "estimated")
         self.assertIsNone(task["override_minutes"])
-
-    def test_attack_6_f6_classroom_plan_check_is_readonly(self):
-        """ATTACK-6 (F6): 运行 gen_classroom_plan.py --check，绝不修改或覆盖教师手改教案"""
-        plan_path = os.path.join(self.self_dir, "classroom-plan.md")
-        manual_content = """# 教师亲手打磨的精品翻转课堂教案
-
-- **本课核心结果**：学生能够独立推导定理并完成核心变形计算。
-- **时间分配**：引入 5 分钟，核心推导 25 分钟，自学拓展 15 分钟。
-- **节点清单**：
-  1. 概念建构与微知识点拨
-  2. 关键引理的分步填空与互动验证
-  3. 典型例题变式演练与易错点分析总结
-本教案由备课组老师经过精心设计与教学实践打磨，确保每一分钟都有明确的师生认知动作，绝不应被任何自动化脚本静默重写或破坏覆盖。
-"""
-        with open(plan_path, "w", encoding="utf-8") as f:
-            f.write(manual_content)
-
-        # 跑 --check 模式
-        code = gen_classroom_plan.check_plan(self.self_dir)
-        self.assertEqual(code, 0)
-
-        # 检查文件内容是否原封未动
-        with open(plan_path, "r", encoding="utf-8") as f:
-            current_content = f.read()
-        self.assertEqual(current_content, manual_content, "F6 失败: --check 破坏或重写了教师教案！")
-
-    def test_attack_7_f7_classroom_plan_placeholders_blocked(self):
-        """ATTACK-7 (F7): 教案包含占位符时运行 --check，成功拦截"""
-        plan_path = os.path.join(self.self_dir, "classroom-plan.md")
-        placeholder_content = "# 尚未填写的教案\n本节核心结果：______\n时间安排：______\n" + "B" * 200
-        with open(plan_path, "w", encoding="utf-8") as f:
-            f.write(placeholder_content)
-
-        code = gen_classroom_plan.check_plan(self.self_dir)
-        self.assertEqual(code, 1, "F7 失败: 包含未替换占位符的教案未被 --check 拦截！")
 
     def test_attack_8_f10_token_consumed_after_confirm(self):
         """ATTACK-8 (F10): Phase 0 断点通过后，验证令牌文件已被物理销毁"""

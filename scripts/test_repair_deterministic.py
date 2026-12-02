@@ -147,11 +147,11 @@ class RepairDeterministicTest(unittest.TestCase):
 
     # -- DET-04 ----------------------------------------------------------
     def test_route_and_edge_send_deterministic_to_engine_node(self):
-        # 真实确定性码：课堂计划缺失 → 确定性生成（不是派作者改文本）
+        # 真实确定性码：渲染资源缺失 → 确定性修资源（不是派作者改文本）
         issue = iss.normalize_issue(
-            {"severity": "error", "message": "classroom-plan.md 缺失",
-             "category": "artifact"},
-            gate="check_budget")
+            {"severity": "error", "message": "缺少本地 KaTeX 资源",
+             "category": "render"},
+            gate="check_render")
         self.assertEqual(issue["repair_kind"], "deterministic")
         d = iss.decide_route([issue])
         self.assertEqual(d["action"], "REPAIR_DETERMINISTIC")

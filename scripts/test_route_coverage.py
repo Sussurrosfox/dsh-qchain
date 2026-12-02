@@ -23,7 +23,7 @@ from workflow import issues as iss  # noqa: E402
 
 SCRIPTS_DIR = os.path.join(PLUGIN_ROOT, "scripts")
 CODE_LITERAL = re.compile(
-    r"""["']((?:FIDELITY|LATEX|NUMBERING|DIALOGUE|SEMANTIC|PROVENANCE|PROV|SCOPE|BUDGET|CLASSROOM|RENDER)_[A-Z0-9_]+)["']""")
+    r"""["']((?:FIDELITY|LATEX|NUMBERING|DIALOGUE|SEMANTIC|PROVENANCE|PROV|SCOPE|BUDGET|RENDER)_[A-Z0-9_]+)["']""")
 
 # 明确不参与路由的码：由门禁内部聚合用，或属于报告分类而非可修复缺陷
 IGNORED = {

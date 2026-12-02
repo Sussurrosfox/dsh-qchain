@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-TOOL_VERSION = "1.2"
+TOOL_VERSION = "1.3"
 r"""render_smoke.py — 双模视觉冒烟：把最易出渲染事故的页面渲染成 PNG 供真人复核
 
 背景（§19 事故复盘）：结构门禁全绿 ≠ 排版正确。曾出现 PDF 选项整段空白、
@@ -31,8 +31,14 @@ pdftoppm 渲染成 PNG，落入审读包目录的 smoke/ 子目录，并打印�
 用法:
   python render_smoke.py --self-dir <self> [--format {text,json}] [--json PATH]
                          [--pdfs student,teacher]
+  # v1.3 human-review.json 官方写入通道（只读写冒烟产物，不重跑渲染）:
+  python render_smoke.py --self-dir <self> --human-review-template [--force]
+  python render_smoke.py --self-dir <self> --record-human-review
+                         --reviewer "<真人姓名>" --judgment "<png>=pass|fail" ...
+                         [--evidence "<png>=依据"] [--note "说明"]
 退出码: 0=冒烟完成（已生成 PNG 与清单）, 1=存在 problem（缺依赖/渲染失败/
-         未选择任何已知 PDF）。
+         未选择任何已知 PDF）；--record-human-review 另用 2 表示「fail 判定已
+         作为不通过证据落盘（断点不会放行）」，1 表示校验失败、未写文件。
 """
 import argparse
 import glob
@@ -43,6 +49,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 
@@ -52,6 +59,7 @@ for stream in (sys.stdout, sys.stderr):
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPTS)
+PLUGIN_ROOT = os.path.dirname(SCRIPTS)
 import evidence  # noqa: E402
 import png_probe  # noqa: E402  # 复用其 filter 还原器做无 Pillow 的退化解码
 
@@ -78,6 +86,37 @@ DEFAULT_REPORT_REL = os.path.join(".pd", "reports", "render_smoke.json")
 #: 已知 PDF 基名白名单与 --pdfs 缺省值（双模交付的固定文件名）
 PDF_NAMES = ("student", "teacher")
 DEFAULT_PDFS = "student,teacher"
+
+# ---------------------------------------------------------------------------
+# human-review.json 官方写入通道（P6）：骨架生成 + 硬校验落盘。
+# 契约与 workflow/nodes/human_review_nodes.py 的 _validate_review 完全对齐
+# （schema qchain-smoke-human-review/1）。零信任门禁本体不得改动——这里只把
+# 同一口径**提前**到写入侧（先自检再落盘），避免真人/宿主手搓 JSON 漏字段、
+# 漏图、fail 无依据，导致断点反复 REJECT。
+# ---------------------------------------------------------------------------
+HUMAN_REVIEW_SCHEMA = "qchain-smoke-human-review/1"
+HUMAN_REVIEW_NAME = "human-review.json"
+MANIFEST_NAME = "smoke-manifest.json"
+JUDGMENTS = ("pass", "fail")
+REVIEW_METHOD = "逐张目视（present 后人工过目）"
+REVIEW_DESCRIPTION = "真人目视复核记录（Agent/验收者不得代填或编造）"
+#: judgment=pass 且未给 --evidence/--note 时的缺省复核依据（fail 必须显式给）
+PASS_EVIDENCE_DEFAULT = ("真人逐张目视：① 选项组无缺字形 ② 无整段空白 "
+                         "③ 无宏泄漏 ④ 无乱码")
+#: Agent/模型名指纹（ASCII 词元）：human-review.json 是真人过目证据，
+#: Agent 严禁代填——reviewer 命中即拒绝并提示填真人姓名。
+AGENT_NAME_TOKENS = frozenset({
+    "agent", "agents", "subagent", "subagents", "ai", "bot", "bots",
+    "gpt", "chatgpt", "claude", "gemini", "llm", "llms", "assistant",
+    "deepseek", "qwen", "glm", "model", "robot", "copilot", "openai",
+    "anthropic", "autogen", "cursor", "dsh",
+})
+#: 长指纹（>=4 字符）另做子串比对，覆盖 "myagent"/"claude3" 之类连写
+AGENT_NAME_SUBSTRINGS = ("agent", "subagent", "chatgpt", "claude", "gemini",
+                         "assistant", "deepseek", "openai", "anthropic",
+                         "autogen", "copilot")
+#: 中文 Agent 指纹（真人姓名不会命中）
+AGENT_NAME_CN = ("助手", "机器人", "智能体", "模型", "脚本", "自动生成")
 
 # ---------------------------------------------------------------------------
 # machine-check（v1.2，WP-11）：确定性像素指标（无模型参与，可复算复核）。
@@ -505,7 +544,465 @@ def print_checklist(items, smoke_dir):
     log("复核完成后请把逐张判定写入同目录 human-review.json"
         "（schema qchain-smoke-human-review/1）——流水线 t4 人工复核断点"
         "据此放行，验收模型无图像输入时以该双通道证据替代目视。")
+    log("官方通道（推荐，免手搓 JSON）：先生成骨架再落盘 ——")
+    log("  ① python -X utf8 scripts/render_smoke.py --self-dir <self> "
+        "--human-review-template")
+    log("  ② python -X utf8 scripts/render_smoke.py --self-dir <self> "
+        "--record-human-review --reviewer \"<真人姓名>\" "
+        "--judgment \"<png>=pass\" ...")
     print("=" * 64)
+
+
+# ---------------------------------------------------------------------------
+# human-review.json 官方写入通道（P6）
+# ---------------------------------------------------------------------------
+def _smoke_dir(self_dir):
+    """<self>/.pd/review/smoke（与 human_review_nodes.SMOKE_DIR_REL 一致）。"""
+    return os.path.join(self_dir, SMOKE_DIR_REL)
+
+
+def human_review_path(self_dir):
+    """<self>/.pd/review/smoke/human-review.json。"""
+    return os.path.join(_smoke_dir(self_dir), HUMAN_REVIEW_NAME)
+
+
+def _read_json_file(path):
+    """读 JSON → (doc 或 None, 错误说明 或 "")。纯读，不建目录。"""
+    if not os.path.isfile(path):
+        return None, "文件不存在"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f), ""
+    except (OSError, ValueError) as e:
+        return None, "不可读: %s" % e
+
+
+def load_smoke_manifest(smoke_dir):
+    """读 smoke-manifest.json → (manifest dict 或 None, 错误说明 或 "")。"""
+    path = os.path.join(smoke_dir, MANIFEST_NAME)
+    if not os.path.isfile(path):
+        return None, ("smoke-manifest.json 不存在（%s）：请先运行 "
+                      "scripts/render_smoke.py 生成冒烟截图与清单" % path)
+    doc, err = _read_json_file(path)
+    if doc is None:
+        return None, "smoke-manifest.json %s（%s）" % (err, path)
+    if not isinstance(doc, dict):
+        return None, "smoke-manifest.json 不是 JSON 对象（%s）" % path
+    return doc, ""
+
+
+def expected_png_names(manifest):
+    """smoke-manifest.items 中的 PNG 基名（去重保序）。与门禁同口径。"""
+    names = []
+    items = (manifest.get("items") or []) if isinstance(manifest, dict) else []
+    for it in items:
+        name = os.path.basename(
+            str((it or {}).get("png") or "").replace("\\", "/"))
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _manifest_pages(manifest):
+    """PNG 基名 → 页码（骨架填写参考；同图多条目取首个）。"""
+    pages = {}
+    items = (manifest.get("items") or []) if isinstance(manifest, dict) else []
+    for it in items:
+        name = os.path.basename(
+            str((it or {}).get("png") or "").replace("\\", "/"))
+        if name and name not in pages:
+            pages[name] = (it or {}).get("page")
+    return pages
+
+
+def _pngs_on_disk(smoke_dir):
+    """冒烟目录下的 PNG 文件名（清单外补证的存在性依据）。"""
+    try:
+        return sorted(n for n in os.listdir(smoke_dir)
+                      if n.lower().endswith(".png"))
+    except OSError:
+        return []
+
+
+def _machine_check_ref(smoke_dir):
+    """machine-check.json 摘要（模板里供真人对照；缺失返回 None）。"""
+    path = os.path.join(smoke_dir, MACHINE_CHECK_NAME)
+    if not os.path.isfile(path):
+        return None
+    doc, err = _read_json_file(path)
+    if doc is None:
+        return {"path": MACHINE_CHECK_NAME, "readable": False, "error": err}
+    overall = doc.get("overall") if isinstance(doc, dict) else None
+    return {"path": MACHINE_CHECK_NAME, "readable": True,
+            "overall": overall if isinstance(overall, dict) else None}
+
+
+def build_human_review_template(manifest, smoke_dir=None):
+    """按 smoke-manifest 生成 human-review.json 骨架 dict（judgment 留空）。
+
+    骨架字段与门禁期望结构一致：schema/reviewer/reviewed_at/smoke_status/
+    images[file,page,judgment,evidence]/conclusion。真人只需逐张填
+    judgment 与 evidence，再用 --record-human-review 落盘。
+    """
+    expected = expected_png_names(manifest)
+    pages = _manifest_pages(manifest)
+    doc = {
+        "schema": HUMAN_REVIEW_SCHEMA,
+        "description": REVIEW_DESCRIPTION,
+        "reviewer": None,
+        "reviewer_role": "材料所有人/真人",
+        "reviewed_at": None,
+        "review_method": REVIEW_METHOD,
+        "smoke_status": None,
+        "images": [{"file": name, "page": pages.get(name), "judgment": None,
+                    "evidence": None} for name in expected],
+        "conclusion": None,
+        "note": None,
+        "instructions": [
+            "本文件是**骨架**：reviewer / reviewed_at / smoke_status 与每张"
+            " judgment / evidence 均待真人填写（留空即被门禁拒绝）。",
+            "逐张目视四类检查单：① 缺字形（选项括号内整段空白）"
+            "② 整段空白（>约 25% 页高无墨）③ 宏泄漏（\\fillin 等字面）"
+            "④ 乱码（方块/问号/错位）。",
+            "填好后用 --record-human-review 落盘（原子写 + 门禁同口径自检）：",
+            "python -X utf8 scripts/render_smoke.py --self-dir <self> "
+            "--record-human-review --reviewer \"<真人姓名>\" "
+            "--judgment \"<png>=pass|fail\" [--judgment ...] "
+            "[--evidence \"<png>=依据说明\"] [--note \"整体说明\"]",
+            "reviewer 必须是真人署名：Agent/模型名（agent/subagent/AI/gpt/"
+            "claude/助手 等）会被拒绝——Agent 严禁代填 human-review.json。",
+        ],
+    }
+    if smoke_dir:
+        mc = _machine_check_ref(smoke_dir)
+        if mc:
+            doc["machine_check"] = mc
+    return doc
+
+
+def write_json_atomic(path, doc):
+    """原子写 JSON（同目录 tmp + os.replace，UTF-8，indent=2）。返回路径。"""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".%s-" % HUMAN_REVIEW_NAME,
+                               suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:  # pragma: no cover - tmp 已被移走/删除
+            pass
+        raise
+    return path
+
+
+def reviewer_problems(reviewer):
+    """真人署名校验 → problems 列表（空 = 合格）。纯函数。
+
+    红线：human-review.json 是「真人目视」证据，Agent 严禁代填。ASCII 指纹
+    按词元比对（"subagent-xxx"/"gpt-4o"/"Claude-3" 均命中），长指纹
+    （>=4 字符）另做子串比对以覆盖 "myagent" 之类连写；中文指纹按子串比对。
+    """
+    name = str(reviewer or "").strip()
+    if not name:
+        return ["缺 --reviewer：human-review.json 的 reviewer 必须是真人署名"
+                "（写清姓名/称呼，如 \"张老师\"）"]
+    lowered = name.lower()
+    hits = [cn for cn in AGENT_NAME_CN if cn in lowered]
+    tokens = re.findall(r"[a-z0-9]+", lowered)
+    for tok in tokens:
+        if tok in AGENT_NAME_TOKENS:
+            hits.append(tok)
+    for sub in AGENT_NAME_SUBSTRINGS:
+        if sub not in hits and any(sub in tok for tok in tokens):
+            hits.append(sub)
+    if hits:
+        return ["reviewer=%r 命中 Agent/模型名指纹（%s）：human-review.json 是"
+                "真人目视证据，Agent 严禁代填——请填真人姓名/称呼"
+                % (name, "/".join(sorted(set(hits))))]
+    return []
+
+
+def parse_named_values(pairs, flag, problems):
+    """解析重复的 "<file>=<value>" → dict。解析错误追加到 problems。"""
+    out = {}
+    for raw in pairs or []:
+        text = str(raw or "")
+        if "=" not in text:
+            problems.append("%s %r 缺 \"=\"（格式：<png>=<值>）" % (flag, text))
+            continue
+        key, value = text.split("=", 1)
+        name = os.path.basename(key.strip().replace("\\", "/"))
+        value = value.strip()
+        if not name:
+            problems.append("%s %r 缺文件名" % (flag, text))
+            continue
+        if not value:
+            problems.append("%s %r 缺取值" % (flag, text))
+            continue
+        out[name] = value
+    return out
+
+
+def validate_human_review(doc, expected, smoke_dir=""):
+    """按门禁同一契约自检 human-review.json → problems。纯函数。
+
+    复刻 workflow/nodes/human_review_nodes._validate_review 的口径（门禁本体
+    不得改动，这里只提前同口径）：schema / reviewer / reviewed_at /
+    smoke_status=pass / 清单每图 judgment=pass 且 evidence 非空 / 清单外条目
+    同样校验且必须在盘。
+    """
+    if not isinstance(doc, dict):
+        return ["human-review.json 不是 JSON 对象"]
+    problems = []
+    if doc.get("schema") != HUMAN_REVIEW_SCHEMA:
+        problems.append("schema 不符：期望 %s，实际 %r"
+                        % (HUMAN_REVIEW_SCHEMA, doc.get("schema")))
+    for field in ("reviewer", "reviewed_at"):
+        if not str(doc.get(field) or "").strip():
+            problems.append("缺字段 %s" % field)
+    if doc.get("smoke_status") != "pass":
+        problems.append("smoke_status=%r（期望 pass）" % doc.get("smoke_status"))
+    images = doc.get("images")
+    if not isinstance(images, list):
+        problems.append("缺 images 数组")
+        return problems
+    judged = {}
+    for it in images:
+        if isinstance(it, dict) and it.get("file"):
+            judged[os.path.basename(str(it["file"]).replace("\\", "/"))] = it
+    for name in expected:
+        it = judged.get(name)
+        if it is None:
+            problems.append("缺 %s 的判定记录" % name)
+            continue
+        if it.get("judgment") != "pass":
+            problems.append("%s 判定为 %r（未通过真人目视）"
+                            % (name, it.get("judgment")))
+        if not str(it.get("evidence") or "").strip():
+            problems.append("%s 缺 evidence（复核依据说明）" % name)
+    for name, it in judged.items():
+        if name in expected:
+            continue
+        if it.get("judgment") != "pass":
+            problems.append("清单外条目 %s 判定为 %r（不得放行）"
+                            % (name, it.get("judgment")))
+        if not str(it.get("evidence") or "").strip():
+            problems.append("清单外条目 %s 缺 evidence" % name)
+        if smoke_dir and not os.path.exists(os.path.join(smoke_dir, name)):
+            problems.append("清单外条目 %s 在冒烟目录中不存在（%s）"
+                            % (name, smoke_dir))
+    return problems
+
+
+def cross_check_with_gate(doc, expected, smoke_dir=""):
+    """用零信任门禁的真实 _validate_review 复检 → problems（借检不改门禁）。
+
+    缺 langgraph 等导入依赖时返回 []（降级为 validate_human_review 的同口径
+    自检）；门禁签名异常时返回一条 problem 而非静默放行。
+    """
+    try:
+        if PLUGIN_ROOT not in sys.path:
+            sys.path.insert(0, PLUGIN_ROOT)
+        from workflow.nodes.human_review_nodes import _validate_review
+    except Exception:  # pragma: no cover - 环境缺 langgraph 的退化路径
+        return []
+    try:
+        return list(_validate_review(doc, expected, smoke_dir))
+    except Exception as e:  # pragma: no cover - 门禁签名变化时的防御
+        return ["门禁自检异常（%s）：%s" % (type(e).__name__, e)]
+
+
+def _dedupe(items):
+    """去重保序。"""
+    seen, out = set(), []
+    for it in items:
+        if it in seen:
+            continue
+        seen.add(it)
+        out.append(it)
+    return out
+
+
+def _report_problems(problems):
+    for p in _dedupe(problems):
+        log("[problem] " + p)
+
+
+def cmd_human_review_template(self_dir, force=False):
+    """--human-review-template：按 manifest 写骨架。返回退出码（0 成功）。"""
+    self_dir = os.path.abspath(self_dir)
+    smoke_dir = _smoke_dir(self_dir)
+    manifest, err = load_smoke_manifest(smoke_dir)
+    if manifest is None:
+        log("[problem] " + err)
+        return 1
+    expected = expected_png_names(manifest)
+    if not expected:
+        log("[problem] smoke-manifest.json 无 PNG 条目（冒烟清单为空）："
+            "请先重跑 scripts/render_smoke.py")
+        return 1
+    path = human_review_path(self_dir)
+    rel = os.path.relpath(path, self_dir).replace(os.sep, "/")
+    if os.path.isfile(path) and not force:
+        log("[problem] %s 已存在，拒绝覆盖（--force 才允许重建骨架；"
+            "已有判定请改用 --record-human-review 落盘）" % rel)
+        return 1
+    doc = build_human_review_template(manifest, smoke_dir)
+    try:
+        write_json_atomic(path, doc)
+    except OSError as e:
+        log("[problem] human-review.json 骨架落盘失败: %s" % e)
+        return 1
+    log("human-review.json 骨架已写出: %s" % rel)
+    log("已按 smoke-manifest.json 全量列出 %d 张图（judgment/evidence 留空）: %s"
+        % (len(expected), "、".join(expected)))
+    missing = [n for n in expected
+               if not os.path.isfile(os.path.join(smoke_dir, n))]
+    if missing:
+        log("[warn] 以下 PNG 不在盘，门禁将拒绝放行（请重跑 render_smoke.py）: %s"
+            % "、".join(missing))
+    log("请逐张填写 judgment=pass/fail 与 evidence 后加 --record-human-review "
+        "落盘，reviewer 必须是真人署名（Agent/模型名会被拒绝）")
+    log("  python -X utf8 scripts/render_smoke.py --self-dir <self> "
+        "--record-human-review --reviewer \"<真人姓名>\" "
+        "--judgment \"<png>=pass|fail\" [--evidence \"<png>=依据\"] "
+        "[--note \"说明\"]")
+    return 0
+
+
+def cmd_record_human_review(self_dir, reviewer=None, judgment_pairs=None,
+                            evidence_pairs=None, note=None):
+    """--record-human-review：硬校验 + 原子落盘。返回退出码。
+
+    退出码：0 = 全部 pass 已落盘（门禁可放行）；2 = 存在 fail 判定（已作为
+    「不通过证据」落盘，断点不会放行）；1 = 校验失败，拒绝写入（盘上文件不动）。
+    """
+    self_dir = os.path.abspath(self_dir)
+    smoke_dir = _smoke_dir(self_dir)
+    problems = []
+    manifest, err = load_smoke_manifest(smoke_dir)
+    if manifest is None:
+        log("[problem] " + err)
+        return 1
+    expected = expected_png_names(manifest)
+    if not expected:
+        log("[problem] smoke-manifest.json 无 PNG 条目：请先重跑 "
+            "scripts/render_smoke.py")
+        return 1
+    pages = _manifest_pages(manifest)
+
+    # 1. reviewer：非空 + 非 Agent 名
+    problems.extend(reviewer_problems(reviewer))
+    # 2. 逐图判定 / 依据解析
+    raw_judgments = parse_named_values(judgment_pairs, "--judgment", problems)
+    evidence_map = parse_named_values(evidence_pairs, "--evidence", problems)
+    judgments = {}
+    for name, value in raw_judgments.items():
+        v = value.strip().lower()
+        if v not in JUDGMENTS:
+            problems.append("%s 的 judgment=%r 非法（只接受 %s）"
+                            % (name, value, "/".join(JUDGMENTS)))
+            continue
+        judgments[name] = v
+    # 3. 每张清单图都要有判定（漏一张就被门禁 REJECT，故写入前拦下）
+    for name in expected:
+        if name not in judgments:
+            problems.append("缺 %s 的判定：每张清单图都要 "
+                            "--judgment \"%s=pass|fail\"" % (name, name))
+    # 4. 判定/依据只能针对真实产物（清单图或冒烟目录内的 PNG）
+    allowed = set(expected) | set(_pngs_on_disk(smoke_dir))
+    for name in sorted(set(judgments) | set(evidence_map)):
+        if name not in allowed:
+            problems.append("%s 既不在 smoke-manifest 清单中，也不在冒烟目录 "
+                            "%s 里：判定只能针对真实渲染出的页面"
+                            % (name, os.path.relpath(smoke_dir, self_dir)
+                               .replace(os.sep, "/")))
+    # 5. 文件存在性核对（清单与产物不一致时「真人看过这页」无从核对）
+    for name in expected:
+        if not os.path.isfile(os.path.join(smoke_dir, name)):
+            problems.append("冒烟截图 %s 不在盘（%s）：清单与产物不一致，"
+                            "请重跑 scripts/render_smoke.py 后再复核"
+                            % (name, smoke_dir))
+    # 6. fail 必须写明依据
+    for name, verdict in judgments.items():
+        if verdict == "fail" and not str(evidence_map.get(name) or "").strip():
+            problems.append("%s 判定 fail 但缺 --evidence \"%s=<依据>\"："
+                            "不通过结论必须写明看到的问题" % (name, name))
+
+    if problems:
+        _report_problems(problems)
+        log("已拒绝写入：%s 未改动"
+            % os.path.relpath(human_review_path(self_dir), self_dir)
+            .replace(os.sep, "/"))
+        return 1
+
+    note_text = str(note or "").strip()
+    ordered = list(expected) + sorted(n for n in judgments
+                                      if n not in expected)
+    images = []
+    for name in ordered:
+        if name not in judgments:
+            continue
+        text = str(evidence_map.get(name) or "").strip()
+        if not text:
+            text = note_text or PASS_EVIDENCE_DEFAULT
+        images.append({"file": name, "page": pages.get(name),
+                       "judgment": judgments[name], "evidence": text})
+    all_pass = all(it["judgment"] == "pass" for it in images)
+    conclusion = "%d 张冒烟截图逐张目视复核%s。" % (
+        len(images),
+        "全部通过，过目 DoD 满足" if all_pass else "存在不通过项，不得放行")
+    if note_text:
+        conclusion += "复核说明：" + note_text
+    doc = {
+        "schema": HUMAN_REVIEW_SCHEMA,
+        "description": REVIEW_DESCRIPTION,
+        "reviewer": str(reviewer or "").strip(),
+        "reviewer_role": "材料所有人/真人",
+        "reviewed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "review_method": REVIEW_METHOD,
+        "smoke_status": "pass" if all_pass else "fail",
+        "images": images,
+        "conclusion": conclusion,
+        "note": note_text or None,
+        "recorded_by": {"tool": TOOL_NAME, "tool_version": TOOL_VERSION,
+                        "manifest": MANIFEST_NAME},
+    }
+
+    # 7. 落盘前自检：本模块同口径 + 真实门禁 _validate_review 双重复核
+    gate_problems = []
+    if all_pass:
+        gate_problems.extend(validate_human_review(doc, expected, smoke_dir))
+        gate_problems.extend(cross_check_with_gate(doc, expected, smoke_dir))
+    if gate_problems:
+        _report_problems(gate_problems)
+        log("已拒绝写入：human-review.json 未改动（自检未通过，"
+            "写出也必被 t4 断点 REJECT）")
+        return 1
+
+    path = human_review_path(self_dir)
+    try:
+        write_json_atomic(path, doc)
+    except OSError as e:
+        log("[problem] human-review.json 落盘失败: %s" % e)
+        return 1
+    log("human-review.json 已落盘: %s"
+        % os.path.relpath(path, self_dir).replace(os.sep, "/"))
+    log("  reviewer=%r, reviewed_at=%s, smoke_status=%s, 图 %d 张"
+        % (doc["reviewer"], doc["reviewed_at"], doc["smoke_status"],
+           len(images)))
+    if all_pass:
+        log("自检通过（与 human_review_nodes._validate_review 同口径）："
+            "t4 人工复核断点可放行")
+        return 0
+    log("[warn] 存在 fail 判定：该记录已作为**不通过证据**落盘，"
+        "t4 人工复核断点不会放行；修复缺陷后重跑 render_smoke.py 并重新复核")
+    return 2
 
 
 def run_smoke(self_dir, pdfs=None, report_path=None):
@@ -635,12 +1132,47 @@ def main(argv=None):
                     help="参与冒烟的 PDF 基名（逗号分隔，缺省 "
                          "%s）；只有被选中且存在的 PDF 才参与，缺 PDF "
                          "不记 problem" % DEFAULT_PDFS)
+    # --- human-review.json 官方写入通道（P6；不渲染 PDF，只读写冒烟产物）---
+    ap.add_argument("--human-review-template", action="store_true",
+                    help="按 smoke-manifest.json 在同目录写出 human-review.json "
+                         "骨架（schema/全量 images 齐备，judgment/evidence 留空）；"
+                         "已存在则拒绝，需 --force 才重建")
+    ap.add_argument("--record-human-review", action="store_true",
+                    help="硬校验后原子落盘 human-review.json（需 --reviewer 与逐图 "
+                         "--judgment）；校验失败不写文件、非 0 退出")
+    ap.add_argument("--judgment", metavar="FILE=pass|fail", action="append",
+                    default=None,
+                    help="单张冒烟 PNG 的真人判定，可重复（如 "
+                         "student-p1.png=pass）")
+    ap.add_argument("--evidence", metavar="FILE=TEXT", action="append",
+                    default=None,
+                    help="单张 PNG 的复核依据说明，可重复；judgment=fail 时必填")
+    ap.add_argument("--reviewer", metavar="NAME", default=None,
+                    help="真人署名（写入 reviewer；Agent/模型名会被拒绝）")
+    ap.add_argument("--note", metavar="TEXT", default=None,
+                    help="整体复核说明（写入 note/conclusion，并作为缺省 evidence）")
+    ap.add_argument("--force", action="store_true",
+                    help="允许 --human-review-template 覆盖已存在的 "
+                         "human-review.json（默认拒绝，保护真人已填记录）")
     args = ap.parse_args(argv)
 
     self_dir = os.path.abspath(args.self_dir)
     if not os.path.isdir(self_dir):
         print("%s self 工作区不存在: %s" % (LOG, self_dir))
         return 1
+
+    # human-review 通道：只读写冒烟产物，不重跑渲染（免 pdftoppm 依赖）。
+    if args.human_review_template and args.record_human_review:
+        print("%s --human-review-template 与 --record-human-review 只能二选一"
+              % LOG)
+        return 1
+    if args.human_review_template:
+        return cmd_human_review_template(self_dir, force=args.force)
+    if args.record_human_review:
+        return cmd_record_human_review(
+            self_dir, reviewer=args.reviewer,
+            judgment_pairs=args.judgment, evidence_pairs=args.evidence,
+            note=args.note)
 
     report, code = run_smoke(self_dir, pdfs=args.pdfs, report_path=args.json)
     problems = [i["message"] for i in report["issues"]]

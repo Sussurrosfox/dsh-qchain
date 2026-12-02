@@ -290,18 +290,26 @@ def _writer_certifies(self_dir, sec, requests, current_digest, edges,
 
     A21：``manual`` 为手工编辑登记（{section: {digest, reason}}）。登记项
     摘要与当前字节一致时，视为已声明的人工改动，writer 链放行——这替代了
-    "为了过血缘硬造一次派发"的规避；摘要不一致（登记后又改过）不放行，
-    并在 detail 里指出，避免登记沦为永久免检。
+    "为了过血缘硬造一次派发"的规避。
+
+    A26（2026-11-27 修复）：登记摘要不一致（登记后又改过）**不再是短路拒绝**，
+    只作为 detail 提示并把判定让回派发血缘。旧实现直接 ``return False``，
+    等于让一条过期登记永久压死真实血缘链——而摘要变化是流水线自身的正常
+    步骤（确定性强补丁、shuffle_options 打乱选项都会改写 sec*.tex），于是
+    「人工登记一次 → 之后每次改动都必然 PROV_WRITER_DIGEST_MISSING」。
+    事故：CA_11.2 运行里 sec1 / sec2 各因这条假阳性被误派一次返修单，白烧
+    两次内容返修额度，还要人工删登记条目才能继续。
     """
+    manual_note = None
     if manual:
         entry = manual.get(sec)
         if entry:
             recorded = entry.get("digest") or ""
             if recorded == current_digest:
                 return True, "manual-edit: %s" % (entry.get("reason") or "")
-            best = ("已有手工编辑登记，但其摘要与当前 %s.tex 不符"
-                    "（登记后又改动过？请重新 --register-manual-edit）" % sec)
-            return False, best
+            manual_note = ("已有手工编辑登记，但其摘要与当前 %s.tex 不符"
+                           "（登记后又改动过？请重新 --register-manual-edit）"
+                           % sec)
     best = None
     for req in requests:
         artifacts = [a for a in (req.get("artifacts") or [])
@@ -331,7 +339,12 @@ def _writer_certifies(self_dir, sec, requests, current_digest, edges,
                           % req.get("dispatch_id"))
         best = best or ("派发单 %s 认证的摘要与当前切片不符"
                         % req.get("dispatch_id"))
-    return False, best or "该小节没有任何写作派发单"
+    # 过期人工登记只作为「解释得更好」的 detail：血缘链没认证成功时优先报它，
+    # 让运维一眼看到该重登记，而不是被泛化的「没有写作派发单」误导。两者都存在
+    # 时并列给出——只报其一都会让运维漏掉一条待处理线索。
+    if best and manual_note:
+        return False, "%s；另：%s" % (best, manual_note)
+    return False, best or manual_note or "该小节没有任何写作派发单"
 
 
 def _artifact_paths_allowed(self_dir, ledger):

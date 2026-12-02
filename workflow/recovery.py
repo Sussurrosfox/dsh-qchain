@@ -69,6 +69,20 @@ REROUTE_TARGETS: Tuple[str, ...] = (
 # 交付节点才会重新发布而不是幂等跳过）。其余动作仍要求 HALTED。
 REOPEN_STAGES: Tuple[str, ...] = ("T4_DELIVERED",)
 
+# 悬空返修单期间的丢弃通道（A29，2026-11-27 事故）：
+# ``repair_section`` 一落盘 stage 就是 REPAIR_LOOP（还没执行），此刻若判定这
+# 张单根本不该派（假阳性门禁 / 误路由 / 问题已另行修好），旧门禁一律要求
+# stage == HALTED，于是唯一出路是「先 resume 让子 Agent 白跑一次（真烧一个
+# 子 Agent、一次超时等待、一格返修额度），撞 no-change 熔断，最后才能
+# retry_gate」——CA_11.2 里这一轮连撞两次，每次白烧 5-10 分钟。
+# 对 REPAIR_LOOP 开放**丢弃类**动作（abandon_dispatch / reroute_to）：它们
+# 本来就要清空 pending_dispatch 并作废预留退款，语义上正是「撤掉这张单」，
+# 不涉及内容与预算，且 patch 会把图拨回门禁决策点，不会凭空造进度。
+# 前提红线：调用者必须确认没有别的进程正在跑同一 thread（否则本 patch 会被
+# 运行中的图覆盖）；台账记录 before_next 供事后核对。
+PENDING_STAGES: Tuple[str, ...] = ("REPAIR_LOOP",)
+PENDING_ACTIONS: Tuple[str, ...] = ("abandon_dispatch", "reroute_to")
+
 
 class RecoveryError(RuntimeError):
     """恢复请求本身非法或被拒绝（未动任何状态）。"""
@@ -435,7 +449,14 @@ def recover(self_dir: str, *, action: str, approved_by: str,
             dispatch_id: Optional[str] = None,
             budgets: Optional[Dict[str, int]] = None, reason: str = "",
             dry_run: bool = False) -> Dict[str, Any]:
-    """执行一次受支持的 HALT 恢复；返回台账 dict（同时落盘）。"""
+    """执行一次受支持的 HALT 恢复；返回台账 dict（同时落盘）。
+
+    非 HALTED 现场的两个例外通道（都是「现场没坏、只是图停在别的 stage」）：
+    * stage ∈ REOPEN_STAGES（T4_DELIVERED）→ 只开放 retry_gate（交付后勘误）。
+    * stage ∈ PENDING_STAGES（REPAIR_LOOP，返修单已写盘未执行）→ 只开放
+      丢弃类动作 abandon_dispatch / reroute_to（A29：不必先让子 Agent 白跑
+      一次再熔断）。dry_run 不受 stage 门限制。
+    """
     approved_by = (approved_by or "").strip()
     if not approved_by:
         raise RecoveryError("恢复必须由真人批准：缺 --approved-by（Agent 不得自我豁免）")
@@ -476,14 +497,22 @@ def recover(self_dir: str, *, action: str, approved_by: str,
     state = dict(snap.values)
     stage_now = str(state.get("stage") or "")
     reopened_from_terminal = False
+    reopened_from_pending = False
     if stage_now != "HALTED" and not dry_run:
         # 终态重开（问题 6）：只对 retry_gate 开放，且仅限交付完成后的阶段。
         if action == "retry_gate" and stage_now in REOPEN_STAGES:
             reopened_from_terminal = True
+        elif action in PENDING_ACTIONS and stage_now in PENDING_STAGES:
+            # A29（2026-11-27）：返修单已写盘、尚未执行的 REPAIR_LOOP 阶段
+            # 开放丢弃类动作——撤单本就是这两个动作的全部语义，patch 会把
+            # 图拨回门禁决策点（不会凭空造进度）。
+            reopened_from_pending = True
         else:
             raise RecoveryError(
                 "当前 stage=%s 不是 HALTED，拒绝恢复（避免动运行中的图；"
-                "交付后勘误请用 --action retry_gate）" % stage_now)
+                "交付后勘误请用 --action retry_gate；"
+                "悬空返修单请用 --action abandon_dispatch / reroute_to）"
+                % stage_now)
 
     as_node, patch = _patch_for(
         action, self_dir=self_dir, target=target, dispatch_id=dispatch_id,
@@ -499,7 +528,9 @@ def recover(self_dir: str, *, action: str, approved_by: str,
         "db_path": db_path,
         "before_checkpoint_id": snap.config["configurable"].get("checkpoint_id"),
         "before_stage": state.get("stage"),
+        "before_next": list(snap.next or ()),
         "reopened_from_terminal": reopened_from_terminal,
+        "reopened_from_pending": reopened_from_pending,
         "as_node": as_node,
         "patch": patch,
         "dry_run": bool(dry_run),
@@ -509,9 +540,15 @@ def recover(self_dir: str, *, action: str, approved_by: str,
         ledger["contract_warning"] = ledger_warn
     # WP-2 审计：retry_gate 会清空挂起单——被丢弃的派发 id 必须可追责
     # （dict 形取 dispatch_id；取不到则 None）。现状只记 reason，丢单不可审计。
-    if action == "retry_gate":
-        ledger["dropped_dispatch_id"] = (
-            _pending_dispatch_id(state.get("pending_dispatch")) or None)
+    # A29：abandon_dispatch / reroute_to 同样是「丢单」动作，一并记账
+    # （弃的是哪张单，事后复盘能直接对上返修限额的退款条目）。
+    if action in ("retry_gate", "abandon_dispatch", "reroute_to"):
+        # 旧检查点挂起单存的是请求文件路径（basename 带 .json），台账与返修
+        # 台账条目都用裸 dispatch_id —— 剥后缀，否则两条记录对不上。
+        _dropped = _pending_dispatch_id(state.get("pending_dispatch")) or None
+        if _dropped and _dropped.endswith(".json"):
+            _dropped = _dropped[:-len(".json")]
+        ledger["dropped_dispatch_id"] = _dropped
     # WP-1 审计：新旧上限进台账（事故复盘时 per_scope/total 漂移可直接核对）。
     if action == "relax_budget":
         old_cfg = state.get("execution_config") or {}

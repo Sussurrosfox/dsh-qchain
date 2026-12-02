@@ -201,6 +201,101 @@ function deriveSelfDirFromPath(hintPath) {
   return '';
 }
 
+/** request_ref 里的派发单目录标记（统一用正斜杠比较，Windows 反斜杠先归一）。 */
+const REF_REQUEST_DIR = '.pd/agent-requests/';
+
+/**
+ * P8 缺陷 A：request_ref 的**自有** self 工作区候选（ref→self 反推的原料）。
+ *
+ * 只做「就地候选」：cwd、cwd/self、workspaceRegistry 的 <工程> 与 <工程>/self、
+ * 当时工程目录/self、以及有界邻近扫描结果。不递归找盘、不猜同名目录。
+ */
+function requestRefOwnerCandidates(ctx) {
+  const out = [];
+  const seen = new Set();
+  const add = (p) => {
+    if (!p) return;
+    let abs = '';
+    try {
+      abs = path.resolve(p);
+    } catch (_) {
+      return;
+    }
+    const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(abs);
+  };
+  add(process.cwd());
+  add(path.join(process.cwd(), 'self'));
+  try {
+    const registry = ctx?.get?.('workspaceRegistry') || ctx?.workspaceRegistry;
+    if (registry && typeof registry.list === 'function') {
+      for (const entry of (registry.list() || [])) {
+        if (!entry || !entry.path) continue;
+        add(entry.path);
+        add(path.join(entry.path, 'self'));
+      }
+    }
+  } catch (_) {}
+  try {
+    add(path.join(resolveCurrentProjectDir(ctx), 'self'));
+  } catch (_) {}
+  try {
+    for (const found of scanSelfWorkspaceNearby(ctx)) add(found);
+  } catch (_) {}
+  return out;
+}
+
+/**
+ * P8 缺陷 A：对形如 `.../.pd/agent-requests/<id>.json` 的 request_ref，**先从
+ * ref 自身反推 self 工作区**，让调用方不必再显式传 self_dir。
+ *
+ * 事故背景（2026-11-27 实测）：request_ref 写成 `.pd/agent-requests/dsp-x.json`
+ * 且不传 self_dir 时，缺省探测会落到宿主 cwd 附近那个「碰巧也像工作区」的旧工程
+ * （本次解析到 D:\Scripts），于是明明给了正确的派发单路径却报未解析到待派发请求。
+ * 口径：
+ *   1. ref 里带非空前缀（`<self>/.pd/agent-requests/x.json`）→ 前缀就是 self
+ *      工作区，按 looksLikeSelfWorkspace 同款形态校验后采信；
+ *   2. ref 只剩文件名 → 在就地候选里按「谁真的拥有这张派发单」反查，**唯一**
+ *      命中才采信（0 个=无线索、≥2 个=歧义，一律返回空串，绝不猜）。
+ * @returns {{dir: string, rel: string}} dir=反推出的 self 工作区；rel=派发单相对 self 的路径
+ */
+function deriveSelfFromRequestRef(ref, ctx) {
+  const raw = String(ref || '').trim();
+  if (!raw) return { dir: '', rel: '' };
+  const norm = raw.replace(/[\\/]+/g, '/');
+  const base = path.basename(norm);
+  if (!/\.json$/i.test(base)) return { dir: '', rel: '' };
+  const rel = REF_REQUEST_DIR + base;
+  const at = norm.toLowerCase().lastIndexOf(REF_REQUEST_DIR);
+  if (at > 0) {
+    const prefix = norm.slice(0, at).replace(/\/+$/, '');
+    if (prefix) {
+      let cand = '';
+      try {
+        cand = path.isAbsolute(prefix) ? path.resolve(prefix) : path.resolve(process.cwd(), prefix);
+      } catch (_) {
+        cand = '';
+      }
+      if (cand && looksLikeSelfWorkspace(cand)) return { dir: cand, rel };
+    }
+  }
+  const owners = [];
+  for (const cand of requestRefOwnerCandidates(ctx)) {
+    try {
+      const p = path.join(cand, '.pd', 'agent-requests', base);
+      if (!fs.existsSync(p) || !fs.statSync(p).isFile()) continue;
+      if (!looksLikeSelfWorkspace(cand)) continue;
+      const abs = path.resolve(cand);
+      const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+      if (!owners.some((o) => o.key === key)) owners.push({ key, dir: abs });
+    } catch (_) {}
+  }
+  if (owners.length !== 1) return { dir: '', rel: '' };
+  return { dir: owners[0].dir, rel };
+}
+
 /** 有界邻近扫描：cwd / workspaceRegistry 下两层内找工作区（只用于兜底）。 */
 function scanSelfWorkspaceNearby(ctx) {
   const roots = [];
@@ -420,6 +515,114 @@ async function runLedger(ctx, selfDir, argv) {
     output: (detail ? `❌ ${detail}\n` : '') + raw,
     payload,
   };
+}
+
+// ---- 宿主模型视觉能力探测（有视觉能力就不该让人工逐张看图） ----------------
+//
+// 旧版把「审查路由能否读图」完全交给 config.yaml 的
+// `agent_dispatch.model_map.T4.vision` 手写声明，而模板里那段整段是注释掉的，
+// 于是永远判定为 False：每个 T4 派发单都被塞上「本路由无图像输入」条款，
+// 最终落到人肉逐张看 PNG（.pd/review/smoke/human-review.json）。
+//
+// 宿主其实知道答案：LLM 服务的模型目录直接给出 inputModalities。这里把答案
+// 落成证据文件，供 Python 侧（workflow/review_capability.py）读取：
+//
+//   <self>/.pd/host-capabilities.json    schema qchain-host-capabilities/1
+//     session  : 当前会话真实路由 {provider, model, name, input_modalities, vision, route_source}
+//     reviewer : 审查方（T4）路由视角；缺省继承会话路由 ⇒ route_source="session-inherited"
+//
+// 解析优先级（以 Python 侧为准）：config.yaml 显式声明 > 本文件 > 模型族启发式。
+// 本文件对 reviewer 只是「继承自会话」的**推断**（派发时子 Agent 未指定路由即
+// 继承父路由），所以它排在人类显式声明之后。
+//
+// 全程 fail-soft：探测是增强项，取不到就什么都不写，绝不成为流水线的失败点。
+const HOST_CAPABILITIES_REL = '.pd/host-capabilities.json';
+const HOST_CAPABILITIES_SCHEMA = 'qchain-host-capabilities/1';
+
+/** 从模型目录条目提取能力视角；未声明模态时返回 null（不猜）。 */
+function hostCapabilityView(info, provider, routeSource) {
+  if (!info || typeof info !== 'object' || !Array.isArray(info.inputModalities)) return null;
+  const modalities = info.inputModalities.filter((m) => typeof m === 'string');
+  return {
+    provider: provider || info.provider || '',
+    model: typeof info.id === 'string' ? info.id : (typeof info.model === 'string' ? info.model : ''),
+    name: typeof info.name === 'string' ? info.name : '',
+    input_modalities: modalities,
+    vision: modalities.includes('image'),
+    route_source: routeSource,
+  };
+}
+
+/** 解析当前 Agent 的生效路由（宿主权威写法，与 read_image 的能力判定同源）。 */
+function resolveActiveRoute(ctx, exec) {
+  const agent = exec && exec.agent;
+  try {
+    const header = agent && agent.session && typeof agent.session.requestHeader === 'function'
+      ? agent.session.requestHeader()
+      : null;
+    const routed = header && header.config ? header.config : null;
+    if (routed && typeof routed.provider === 'string' && typeof routed.model === 'string') {
+      return { provider: routed.provider, model: routed.model, source: 'session-request-header' };
+    }
+  } catch (_) { /* 继续用 options 兜底 */ }
+  try {
+    const options = agent && agent.options ? agent.options : null;
+    if (options && typeof options.provider === 'string' && typeof options.model === 'string') {
+      return { provider: options.provider, model: options.model, source: 'agent-options' };
+    }
+  } catch (_) {}
+  // 兜底：宿主没把 exec 传进来时（部分调用路径只有 args），用 agents 服务的
+  // 当前发起者路由。实测可用（见本轮对 llm.resolveModelInfo 的活体探测）。
+  try {
+    const agents = ctx && typeof ctx.get === 'function' ? ctx.get('agents') : null;
+    const options = agents && typeof agents.currentInitiator === 'function'
+      ? ((agents.currentInitiator() || {}).options || null)
+      : null;
+    if (options && typeof options.provider === 'string' && typeof options.model === 'string') {
+      return { provider: options.provider, model: options.model, source: 'agents-current-initiator' };
+    }
+  } catch (_) {}
+  return null;
+}
+
+/**
+ * 探测并把宿主视觉能力写入 <self>/.pd/host-capabilities.json。
+ * @returns {Promise<object|null>} 落盘的载荷；任何一步失败返回 null。
+ */
+async function recordHostCapabilities(ctx, selfDir, exec) {
+  if (!selfDir) return null;
+  try {
+    const llm = ctx && typeof ctx.get === 'function' ? ctx.get('llm') : null;
+    if (!llm || typeof llm.resolveModelInfo !== 'function') return null;
+    const route = resolveActiveRoute(ctx, exec);
+    if (!route) return null;
+    const info = await llm.resolveModelInfo(route.provider, route.model, exec && exec.signal);
+    const session = hostCapabilityView(info, route.provider, route.source);
+    if (!session) return null; // 模型目录没声明模态 ⇒ 什么都不写，交给 Python 侧判定 unknown
+
+    const abs = path.join(selfDir, ...HOST_CAPABILITIES_REL.split('/'));
+    const previous = qdReadJson(abs) || {};
+    const payload = {
+      schema_version: HOST_CAPABILITIES_SCHEMA,
+      generated_at: new Date().toISOString(),
+      generated_by: 'dsh-qchain/index.js',
+      session,
+      reviewer: hostCapabilityView(info, route.provider, 'session-inherited'),
+    };
+    // 已有的显式 reviewer 证据（非「继承自会话」的推断）不被这轮探测降级覆盖。
+    const prevReviewer = previous && previous.reviewer;
+    if (prevReviewer && typeof prevReviewer === 'object'
+      && prevReviewer.route_source && prevReviewer.route_source !== 'session-inherited') {
+      payload.reviewer = prevReviewer;
+    }
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    const tmp = `${abs}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    fs.renameSync(tmp, abs);
+    return payload;
+  } catch (_) {
+    return null;
+  }
 }
 
 // ---- qchain_dispatch 辅助（q_audit.md 多 Agent 证据链） --------------------
@@ -694,8 +897,13 @@ function qdResolveBatch(selfDir, batchId) {
  * selfDir 猜错时静默返回 []，execute 报「未解析到待派发请求」——用户明明给了
  * 正确的相对/绝对路径。现在的口径：按 selfDir → 绝对 → cwd → 项目根 → 祖父目录
  * 依次试；全部不可读时抛 REQUEST_UNREADABLE，并把试过的路径与同名候选全列出来。
+ *
+ * P8（2026-11-27）：ref 自身形如 `.pd/agent-requests/<id>.json` 时，先从 ref 反推
+ * self 工作区（deriveSelfFromRequestRef）并把那个候选放在 tries **最前**——它是
+ * 这张派发单自己的家，比任何缺省探测都可信。只有显式 self_dir 在场时（deriveFromRef
+ * = false）才不抢先后：写域必须与读到的派发单一致，绝不「读 A 写 B」。
  */
-function qdResolveRequestRef(selfDir, ref) {
+function qdResolveRequestRef(selfDir, ref, ctx, opts = {}) {
   const raw = String(ref || '').trim();
   if (!raw) {
     throw new DispatchSelectionError('REQUEST_REQUIRED', 'request_ref 不能为空。');
@@ -712,9 +920,15 @@ function qdResolveRequestRef(selfDir, ref) {
     const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
     if (!tries.some((t) => t.key === key)) tries.push({ key, abs });
   };
+  // P8 缺陷 A：ref 自身反推的 self 工作区（显式 self_dir 在场时按 opts 关掉）
+  const derived = opts.deriveFromRef === false
+    ? { dir: '', rel: '' }
+    : deriveSelfFromRequestRef(raw, ctx);
   if (path.isAbsolute(raw)) {
     push(raw);
   } else {
+    // 反推出来的候选放在 tries 最前：它是这张派发单自己的家
+    if (derived && derived.dir) push(path.join(derived.dir, derived.rel));
     push(path.join(selfDir, raw));
     push(path.join(process.cwd(), raw));
     const parent = path.dirname(selfDir);
@@ -736,11 +950,15 @@ function qdResolveRequestRef(selfDir, ref) {
   } catch (_) {}
   const lines = [`request_ref 不可读: ${raw}`, '已尝试的路径：']
     .concat(tries.map((t) => `  - ${t.abs}`));
+  if (derived && derived.dir) {
+    lines.push(`该派发单实际所属的 self 工作区（按 ref 反推）：${derived.dir}`);
+  }
   if (sameName.length) {
     lines.push(`工作区 .pd/agent-requests 下存在同名派发单：${sameName.join(', ')}`);
   }
   lines.push('修法：request_ref 用相对 self 工作区的写法（例：.pd/agent-requests/<dispatch_id>.json），'
-    + '或显式传 self_dir=<工程>/self。');
+    + '或显式传 self_dir=<工程>/self。'
+    + '也可以直接传 .pd/agent-requests 下的文件名（.json）——会按 ref 自身反推工作区。');
   throw new DispatchSelectionError('REQUEST_UNREADABLE', lines.join('\n'));
 }
 
@@ -775,7 +993,7 @@ function qdResolveNoArg(selfDir) {
   return qdResolveBatch(selfDir, String([...known][0]));
 }
 
-function qdResolveRequests(selfDir, args) {
+function qdResolveRequests(selfDir, args, ctx) {
   const wantRequest = !!args.request_ref;
   const wantBatch = !!args.batch_id;
   if (wantRequest && wantBatch) {
@@ -783,7 +1001,12 @@ function qdResolveRequests(selfDir, args) {
       'request_ref 与 batch_id 不能同时提供（二者互斥：整批入口用 batch_id，单请求返修用 request_ref）。');
   }
   if (wantRequest) {
-    return { requests: [qdResolveRequestRef(selfDir, args.request_ref)], notes: [] };
+    // P8：只有在没显式指定 self_dir 时才允许 ref 自反推抢先后（读 A 写 B 是更坏的错）
+    return {
+      requests: [qdResolveRequestRef(selfDir, args.request_ref, ctx,
+        { deriveFromRef: !args.self_dir })],
+      notes: [],
+    };
   }
   if (wantBatch) {
     return qdResolveBatch(selfDir, String(args.batch_id));
@@ -1146,7 +1369,7 @@ export function apply(ctx, config = {}) {
         text: value.output || (value.success ? '操作执行成功' : '操作执行失败'),
       }],
     },
-    async execute(args) {
+    async execute(args, exec) {
       // 确定输入位置与基准工程目录
       const baseDir = resolveCurrentProjectDir(ctx, args.input_path || args.project_root);
       const targetInput = args.input_path
@@ -1188,6 +1411,11 @@ export function apply(ctx, config = {}) {
           setupArgs.push('--lesson-minutes', String(args.lesson_minutes));
         }
         await runPython(setupArgs, proj, 60000, pythonBin);
+        // 视觉能力事实必须在 plan 期之前落盘：T4 派发单的「有/无图像输入」
+        // 条款是 node_t4_plan_review 在 Python 侧烘进 instruction 的，等
+        // qchain_dispatch 时才探测就晚了（本轮 recon 实证）。
+        const selfDirForCaps = resolveSelfWorkspaceDir(ctx, undefined, targetInput || proj);
+        await recordHostCapabilities(ctx, selfDirForCaps, exec);
       }
 
       if (args.action === 'status') {
@@ -1291,7 +1519,7 @@ export function apply(ctx, config = {}) {
   // 2. 注册 Tool: qchain_gate
   ctx.tools.register({
     name: 'qchain_gate',
-    description: '运行题链流水线质量与安全门禁校验（pedagogy, numbering, render, fidelity, semantic, scope, provenance, budget, classroom_plan, shuffle, build, check_html, compare, dialogue, review_pack, agent_audit, delivery, test_runtime 或 all）。',
+    description: '运行题链流水线质量与安全门禁校验（pedagogy, numbering, render, fidelity, semantic, scope, provenance, budget, shuffle, build, check_html, compare, dialogue, review_pack, agent_audit, delivery, test_runtime 或 all）。',
     parameters: {
       type: 'object',
       properties: {
@@ -1307,7 +1535,6 @@ export function apply(ctx, config = {}) {
             'scope',
             'provenance',
             'budget',
-            'classroom_plan',
             'shuffle',
             'build',
             'check_html',
@@ -1455,7 +1682,6 @@ export function apply(ctx, config = {}) {
           return runScript('教学预算与长链密度门禁 (check_budget.py)', 'scripts/check_budget.py',
             [targetDir, '--stage', 'delivery', '--json', budReport]);
         },
-        classroom_plan: () => runScript('检查翻转课堂计划卡 (gen_classroom_plan.py)', 'scripts/gen_classroom_plan.py', [targetDir, '--check']),
         shuffle: () => {
           // 只读核对（--verify），严禁 apply 模式改写切片源文件；
           // 落盘 --json 报告与盘面证据对齐。
@@ -1517,8 +1743,7 @@ export function apply(ctx, config = {}) {
       //  · scripts/test_runtime.py 只用合成临时工程（test_runtime.py:6「不依赖
       //    也不触碰真实 self/」），不碰目标工作区；
       //  · scripts/make_review_pack.py 只读 student.pdf/teacher.pdf，写
-      //    .pd/review/ 与 .pd/reports/render_smoke.json；
-      //  · scripts/gen_classroom_plan.py 走 --check 纯只读，不覆写手改教案。
+      //    .pd/review/ 与 .pd/reports/render_smoke.json。
       // 唯一例外是 scripts/deliver.py --dry-run：它内部整轮重跑 build.py 真实
       // 编译，并覆写 .pd/reports/check_*.json 与 *.pdf/*.html（deliver.py:55-74
       // 的 PRE_CHECKS/CHECKS 清单）。若与读这些文件的门禁并发，双方会读到半成品、
@@ -1531,7 +1756,7 @@ export function apply(ctx, config = {}) {
       // 抢 CPU；6 已足以把「耗时之和」压成「分批之和」。
       const GATE_ORDER = [
         'pedagogy', 'numbering', 'fidelity', 'semantic', 'scope', 'provenance',
-        'budget', 'classroom_plan', 'dialogue', 'shuffle', 'build', 'check_html',
+        'budget', 'dialogue', 'shuffle', 'build', 'check_html',
         'render', 'compare', 'review_pack', 'agent_audit', 'test_runtime',
       ];
       const GATE_LAYERS = [GATE_ORDER, ['delivery']];
@@ -1926,7 +2151,17 @@ export function apply(ctx, config = {}) {
       // self/.pd/agent-requests/xxx.json 却报未解析到待派发请求」）。找不到时
       // 必须把试过的路径全列出来——报错要能自救。
       const pathHint = String(args.request_ref || args.input_path || args.input_file || '');
-      const selfDir = resolveSelfWorkspaceDir(ctx, args.self_dir, pathHint);
+      // P8 缺陷 A：未显式传 self_dir 时，request_ref 自身就能反推工作区
+      // （`.pd/agent-requests/<id>.json` 或带前缀路径）。旧口径下宿主 cwd 毗邻的
+      // 旧工程会被优先命中，实测把工作区解析到 D:\Scripts，导致「明明给了正确
+      // 派发单路径却报未解析到待派发请求」。写域必须与派发单同源，故这里先定
+      // self_dir，再走后续原有的解析/认领/台账流程（语义一律不动）。
+      const refDerived = args.self_dir
+        ? { dir: '' }
+        : deriveSelfFromRequestRef(String(args.request_ref || ''), ctx);
+      const selfDir = refDerived && refDerived.dir
+        ? refDerived.dir
+        : resolveSelfWorkspaceDir(ctx, args.self_dir, pathHint);
       const notes = [];
       const fail = (msg) => ({
         success: false,
@@ -1940,6 +2175,9 @@ export function apply(ctx, config = {}) {
       if (!selfDir) {
         return fail('未找到 self/ 工作区目录。\n' + describeSelfDirSearch(ctx, args.self_dir, pathHint));
       }
+      // 视觉能力快照：run/resume 已写过一次（必须早于 T4 plan 期），这里再确认
+      // 一遍，覆盖「换会话/换路由后再派发」的情形。fail-soft，失败不影响派发。
+      await recordHostCapabilities(ctx, selfDir, exec);
 
       // ---- 解析待派发请求 -------------------------------------------------
       // 批次索引优先 / 语义计划兼容 / 绝不扫描全部历史 pending（任务20，C12.2）。
@@ -1948,7 +2186,7 @@ export function apply(ctx, config = {}) {
       {
         let resolved;
         try {
-          resolved = qdResolveRequests(selfDir, args);
+          resolved = qdResolveRequests(selfDir, args, ctx);
         } catch (err) {
           if (err && err.code) {
             return fail(`[${err.code}] ${err.message}`);

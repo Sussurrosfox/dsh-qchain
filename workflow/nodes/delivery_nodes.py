@@ -84,21 +84,12 @@ def _reset_junk_streaks(self_dir: str, scopes, history: List[str]) -> None:
 
 
 def node_t4_make_review_pack(state: ShrinkCoursewareState) -> Dict[str, Any]:
-    """T4: Generate student review pack for controlled acceptance and populate classroom-plan.md."""
+    """T4: Generate student review pack for controlled acceptance."""
     self_dir = state.get("self_dir") or state.get("project_root", ".")
     runner = ScriptRunner(self_dir)
     history = list(state.get("history", []))
 
-    # 1. 自动装配/更新翻转课堂教案 (classroom-plan.md，N1/N2)
-    cov_path = os.path.join(self_dir, "coverage-map.md")
-    if os.path.isfile(cov_path):
-        code_plan, out_plan, err_plan = runner.run_script("gen_classroom_plan.py", [self_dir])
-        if code_plan == 0:
-            history.append("T4: gen_classroom_plan.py 已自动装配翻转课堂计划卡 (classroom-plan.md)")
-        else:
-            history.append(f"T4: gen_classroom_plan 提示 (exit {code_plan}): {(err_plan or out_plan).strip()}")
-
-    # 2. 生成学生审读包
+    # 1. 生成学生审读包
     code, out, err = runner.run_script("make_review_pack.py", [self_dir])
     if code != 0:
         history.append(f"T4: make_review_pack 提示 (exit {code}): {(err or out).strip()}")

@@ -189,10 +189,22 @@ class ShrinkCoursewareState(TypedDict, total=False):
     human_review_path: Optional[str]  # 台账相对路径（.pd/review/smoke/human-review.json）
     human_review_halt: Optional[Dict[str, Any]]  # 挂起 payload（PNG 清单+复核检查单）
 
+    # --- 视觉能力优先的机器复核（2026-12-02：有视觉能力不再要人工看图）---
+    # node_t4_human_review 先解析审查方图像输入能力（workflow/review_capability.py），
+    # 能力 True/None 且 machine-check.json 确定性像素证据齐备 → 机器复核放行，
+    # 不再挂人机断点。旧检查点没有这些键 ⇒ 全部缺省/假值，行为与旧版一致。
+    smoke_machine_review_passed: bool  # 机器/视觉复核放行幂等旗标
+    smoke_machine_check_path: Optional[str]  # 放行依据（.pd/review/smoke/machine-check.json）
+    machine_review: Optional[Dict[str, Any]]  # 机器复核摘要（判过哪些图/overall/能力来源）
+    machine_review_halt: Optional[Dict[str, Any]]  # 可修复断点 payload（T4_MACHINE_REVIEW_REPAIR）
+    reviewer_vision_source: Optional[str]  # 能力来源（config-declared/host-catalog/model-heuristic/unknown）
+    reviewer_vision_provider: Optional[str]  # 能力证据里的 provider
+    reviewer_vision_model: Optional[str]  # 能力证据里的 model
+
     # --- WP-7：对话 hook 引擎自动登记（node_t2_register_hooks）---
     dialogue_hooks: Optional[Dict[str, Any]]  # 登记结果摘要（worker=engine）
     # WP-11 能力预检备案（node_t4_plan_review 规划 patch 落盘审计）
-    reviewer_vision_capable: bool  # T4 模型路由是否声明视觉输入
+    reviewer_vision_capable: bool  # T4 模型路由是否声明视觉输入（2026-12-02 起按证据解析）
 
     # --- Flow Control & Diagnostics ---
     # 中断载荷（hook_register_nodes:80 / build_nodes:139 / repair_nodes:36,473 都会写）。

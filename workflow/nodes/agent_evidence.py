@@ -28,6 +28,15 @@ check_request_attested 状态码（调用方按 allow_unattested 逃生阀判级
                        一律失败无逃生阀
     missing_artifacts  产物缺失
     no_change          产物全部未变化
+
+A34（引擎补丁链背书）：``attested_mismatch`` 的「无逃生阀」是抗伪造设计，
+但把「引擎确定性补丁」也一并判死——CA.11.2 里 Lead 用 ``patch_artifact.py``
+修掉 coverage-map 的竖线后，该产物的派发证据立刻过期，resume 必 HALT，唯一
+出路是手工改写派发单重派。既然 ``check_agent_audit`` 早已把
+``.pd/repairs/*.result.json`` 认作合法引擎写者（CAS + 自检 + 事务落盘），
+证据侧也应认同一条链：**若证据摘要能沿台账里已落盘的 (before→after) 跳数
+逐跳走到磁盘摘要，则视为「子 Agent 产物 + 引擎补丁」仍然成立**（每一跳都
+在台账里，且台账由确定性修补器写出，任意手工改写仍会 HALT）。
 """
 
 import hashlib
@@ -42,6 +51,12 @@ from ..digest_tolerance import digest_match, load_shuffle_edges
 
 #: 证据台账目录（相对 self_dir）
 AGENT_CALLS_REL = os.path.join(".pd", "agent-calls")
+
+#: A34：引擎确定性补丁台账目录（patch_artifact.py --json 落盘位置）
+REPAIRS_LEDGER_REL = os.path.join(".pd", "repairs")
+
+#: A34：证据摘要 → 磁盘摘要 的补丁链最大跳数（防止异常台账把 BFS 拖长）
+ENGINE_PATCH_MAX_HOPS = 8
 
 #: 证据 schema 版本
 EVIDENCE_SCHEMA_VERSION = 1
@@ -124,6 +139,85 @@ def load_evidence(self_dir: str, dispatch_id: str) -> Optional[Dict[str, Any]]:
     return data
 
 
+def load_engine_patch_edges(self_dir: str) -> Dict[str, List[Tuple[str, str]]]:
+    """A34：读引擎确定性补丁台账，返回 {rel: [(before_sha256, after_sha256)]}。
+
+    来源 ``<self_dir>/.pd/repairs/*.result.json``（``patch_artifact.py --json``
+    的台账，与 ``check_agent_audit`` 认的引擎写者是同一批文件）。坏 JSON /
+    ``ok: false`` 的台账整份跳过；缺 ``before_sha256`` 的旧条目也跳过（无法
+    构成一跳）。rel 统一成正斜杠形态，与 ``before``/``output_digests`` 同口径。
+    """
+    out: Dict[str, List[Tuple[str, str]]] = {}
+    directory = os.path.join(self_dir or ".", REPAIRS_LEDGER_REL)
+    if not os.path.isdir(directory):
+        return out
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".result.json"):
+            continue
+        try:
+            with open(os.path.join(directory, name), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("ok") is False:
+            continue
+        written = data.get("written")
+        if not isinstance(written, list):
+            continue
+        for item in written:
+            if not isinstance(item, dict):
+                continue
+            rel = str(item.get("path") or "").replace("\\", "/")
+            before = str(item.get("before_sha256") or "")
+            after = str(item.get("after_sha256") or "")
+            if not rel or not before or not after or before == after:
+                continue
+            bucket = out.setdefault(rel, [])
+            if (before, after) not in bucket:
+                bucket.append((before, after))
+    return out
+
+
+def engine_patch_attests(
+    edges: Dict[str, List[Tuple[str, str]]],
+    rel: str,
+    evidence_digest: Any,
+    disk_digest: Any,
+) -> bool:
+    """A34：证据摘要能否**逐跳**沿引擎补丁台账走到磁盘摘要。
+
+    只认同一条产物的连续补丁链（``rel`` 相同、每一跳的 before 等于上一跳的
+    after），跳数上限 ``ENGINE_PATCH_MAX_HOPS``。任一环缺失即 False——手工
+    改写、别处覆写、台账与盘面脱节都不会被放行。
+    """
+    start = str(evidence_digest or "")
+    target = str(disk_digest or "")
+    if not start or not target or start == target:
+        return False
+    bucket = (edges or {}).get(rel) or []
+    if not bucket:
+        return False
+    seen = {start}
+    frontier = [start]
+    for _ in range(ENGINE_PATCH_MAX_HOPS):
+        nxt: List[str] = []
+        for before, after in bucket:
+            if before not in frontier or after in seen:
+                continue
+            if after == target:
+                return True
+            seen.add(after)
+            nxt.append(after)
+        if not nxt:
+            return False
+        frontier = nxt
+    return False
+
+
 def evidence_matches(evidence: Any, request: Dict[str, Any],
                      disk_digests: Dict[str, Optional[str]],
                      self_dir: str = "") -> bool:
@@ -137,6 +231,10 @@ def evidence_matches(evidence: Any, request: Dict[str, Any],
     验收记录的主控盖章都是确定性、语义中性的变换，交付门禁（check_agent_audit）
     放行它们，这里必须同口径——否则门禁 PASS、run_dispatch 却判
     attested_mismatch 直接 HALT（无逃生阀），resume 场景必死。
+
+    A34：容差仍不吻合时，再看引擎确定性补丁链（``.pd/repairs/*.result.json``
+    的 before→after 逐跳可达）。这条通道只给「确定性修补器改过」的情况开，
+    手工改写/别处覆写照旧 HALT。
     """
     if not isinstance(evidence, dict) or not isinstance(request, dict):
         return False
@@ -155,10 +253,17 @@ def evidence_matches(evidence: Any, request: Dict[str, Any],
     if not changed:
         return False
     edges = load_shuffle_edges(self_dir) if self_dir else {}
+    engine_edges: Optional[Dict[str, List[Tuple[str, str]]]] = None
     for rel in changed:
-        if not digest_match(digests.get(rel), disk_digests.get(rel), rel,
-                            self_dir, shuffle_edges=edges):
-            return False
+        if digest_match(digests.get(rel), disk_digests.get(rel), rel,
+                        self_dir, shuffle_edges=edges):
+            continue
+        if engine_edges is None:
+            engine_edges = load_engine_patch_edges(self_dir) if self_dir else {}
+        if engine_patch_attests(engine_edges, rel, digests.get(rel),
+                                disk_digests.get(rel)):
+            continue
+        return False
     return True
 
 

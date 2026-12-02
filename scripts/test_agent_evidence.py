@@ -235,6 +235,124 @@ class TEV_EvidenceLedger(unittest.TestCase):
 # T-EV-07~08：中断载荷协议防伪造
 # ---------------------------------------------------------------------------
 
+class TEV_EnginePatchAttest(unittest.TestCase):
+    """T-EV-11~16：A34 引擎确定性补丁链背书（仍不放过手工改写）。"""
+
+    def _seed_ledger(self, d, name, rows):
+        """写一份 patch_artifact 形态的结果台账：rows=[(rel, before, after)]。"""
+        directory = os.path.join(d, ".pd", "repairs")
+        os.makedirs(directory, exist_ok=True)
+        payload = {
+            "ok": True,
+            "tool": "patch_artifact",
+            "tool_version": "1.0.0",
+            "applied_at": "2026-11-27T08:00:00+00:00",
+            "written": [
+                {"op": "replace_literal", "path": rel,
+                 "before_sha256": before, "after_sha256": after}
+                for rel, before, after in rows
+            ],
+        }
+        path = os.path.join(directory, name)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        return path
+
+    def test_ev11_single_patch_hop_attests(self):
+        """T-EV-11: 证据摘要 → 引擎补丁一跳 → 磁盘摘要 ⇒ 仍算 ok。"""
+        with tempfile.TemporaryDirectory() as d:
+            write_config(d)
+            state = make_state(d)
+            req = build_req(state)
+            disk = write_artifact(d, "sec1.tex")
+            seed_evidence(d, req, digests={"sec1.tex": "a" * 64})
+            self._seed_ledger(d, "fix.result.json",
+                              [("sec1.tex", "a" * 64, disk)])
+            status, evidence = agent_evidence.check_request_attested(
+                d, req, {"sec1.tex": disk}, allow_unattested=False)
+            self.assertEqual(status, "ok")
+            self.assertIsNotNone(evidence)
+
+    def test_ev12_two_hop_chain_attests(self):
+        """T-EV-12: 两次补丁的链（a→b→盘面）同样成立。"""
+        with tempfile.TemporaryDirectory() as d:
+            write_config(d)
+            state = make_state(d)
+            req = build_req(state)
+            disk = write_artifact(d, "sec1.tex")
+            seed_evidence(d, req, digests={"sec1.tex": "a" * 64})
+            self._seed_ledger(d, "one.result.json",
+                              [("sec1.tex", "a" * 64, "b" * 64)])
+            self._seed_ledger(d, "two.result.json",
+                              [("sec1.tex", "b" * 64, disk)])
+            status, _evidence = agent_evidence.check_request_attested(
+                d, req, {"sec1.tex": disk}, allow_unattested=False)
+            self.assertEqual(status, "ok")
+
+    def test_ev13_no_ledger_still_mismatch(self):
+        """T-EV-13: 没有任何补丁台账 ⇒ 手工改写，仍 attested_mismatch。"""
+        with tempfile.TemporaryDirectory() as d:
+            write_config(d)
+            state = make_state(d)
+            req = build_req(state)
+            disk = write_artifact(d, "sec1.tex")
+            seed_evidence(d, req, digests={"sec1.tex": "a" * 64})
+            status, _evidence = agent_evidence.check_request_attested(
+                d, req, {"sec1.tex": disk}, allow_unattested=True)
+            self.assertEqual(status, "attested_mismatch")
+
+    def test_ev14_ledger_for_other_artifact_does_not_attest(self):
+        """T-EV-14: 台账记的是别的产物 ⇒ 不背书 sec1.tex。"""
+        with tempfile.TemporaryDirectory() as d:
+            write_config(d)
+            state = make_state(d)
+            req = build_req(state)
+            disk = write_artifact(d, "sec1.tex")
+            seed_evidence(d, req, digests={"sec1.tex": "a" * 64})
+            self._seed_ledger(d, "other.result.json",
+                              [("sec2.tex", "a" * 64, disk)])
+            status, _evidence = agent_evidence.check_request_attested(
+                d, req, {"sec1.tex": disk}, allow_unattested=True)
+            self.assertEqual(status, "attested_mismatch")
+
+    def test_ev15_broken_chain_does_not_attest(self):
+        """T-EV-15: 台账链与盘面脱节（after ≠ 磁盘摘要）⇒ 不背书。"""
+        with tempfile.TemporaryDirectory() as d:
+            write_config(d)
+            state = make_state(d)
+            req = build_req(state)
+            disk = write_artifact(d, "sec1.tex")
+            seed_evidence(d, req, digests={"sec1.tex": "a" * 64})
+            self._seed_ledger(d, "stale.result.json",
+                              [("sec1.tex", "a" * 64, "b" * 64)])
+            status, _evidence = agent_evidence.check_request_attested(
+                d, req, {"sec1.tex": disk}, allow_unattested=True)
+            self.assertEqual(status, "attested_mismatch")
+
+    def test_ev16_hop_limit_and_failed_ledger(self):
+        """T-EV-16: 跳数上限 + ok=false 的台账整份跳过。"""
+        hops = agent_evidence.ENGINE_PATCH_MAX_HOPS
+        chain = [("%02x" % (i + 1)) * 32 for i in range(hops + 2)]
+        edges = {"sec1.tex": list(zip(chain, chain[1:]))}
+        # 恰好等于上限内的跳可达；超出则不可达
+        self.assertTrue(agent_evidence.engine_patch_attests(
+            edges, "sec1.tex", chain[0], chain[hops]))
+        self.assertFalse(agent_evidence.engine_patch_attests(
+            edges, "sec1.tex", chain[0], chain[hops + 1]))
+        self.assertFalse(agent_evidence.engine_patch_attests(
+            edges, "sec2.tex", chain[0], chain[1]))
+        # ok=false 的台账（未落盘成功的半成品）不构成任何一跳
+        with tempfile.TemporaryDirectory() as d:
+            path = self._seed_ledger(d, "failed.result.json",
+                                     [("sec1.tex", "a" * 64, "b" * 64)])
+            with open(path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            payload["ok"] = False
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            self.assertEqual(agent_evidence.load_engine_patch_edges(d), {})
+
+
 class TEV_DispatchProtocol(unittest.TestCase):
     """T-EV-07~08：载荷缺 dispatch_protocol 不拦截 / bogus protocol → HALT。"""
 

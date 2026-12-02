@@ -1,5 +1,247 @@
 # 更新日志
 
+## 3.5.0（2026-12-02）——删除课堂教案（时间表）组件 + T4 视觉能力可选声明
+
+### 一、删除课堂教案（classroom-plan）组件
+
+用户反馈：插件总是规划出课堂时间表，但真实课堂里教师**按需选用**要讲的内容，
+并不会严格遵循这张表——该产物在实践中只是额外的一轮生成与门禁负担。本版把这
+整条链路删除，工作流改为「按需选用」：
+
+- 删除生成器 `scripts/gen_classroom_plan.py` 与模板 `templates/classroom-plan.md`
+  （生成、`--check` 只读体检、占位符拦截一并移除）。
+- 解析能力保留并独立：`parse_coverage_map` 迁入新脚本 `scripts/coverage_map.py`
+  （行字典契约逐字段不变：`node_id`/`section`/`objective`/`problem`/
+  `delivery_role`/`practice_mode`/`carrier_qid`/`planned_minutes`/… ），
+  `check_budget`、`estimate_minutes` 改为指向它；表格竖线容差（`\|` → `‖`）与
+  `scripts/md_table.py` 单一入口语义不变。
+- `check_budget` 的 delivery 阶段不再需要教案：删除 `CLASSROOM_PLAN_MISSING` /
+  `CLASSROOM_PLAN_INVALID` 两个码与 `classroom_plan` 统计项；课时预算、学生页数
+  （`STUDENT_PDF_PAGE_OVERFLOW`）与教师选用范围（`.pd/classroom-selection.json`，
+  即「按需选用」的落盘机制）校验原样保留。
+- `build_nodes` 删除 `_require_classroom_plan` / `_pregenerate_classroom_plan` 及
+  T3 的预生成调用：delivery 预算检查改为**只读核验** coverage-map 与页数，不再
+  在检查之前生成任何东西；`delivery_nodes` 里的教案生成调用同步移除。
+- 路由与交付：`workflow/issues.py` 删除相关错误码、消息正则与按类别映射
+  （无法定位产物时仍按 `unknown_target` 停机，不按 category 猜文件）；
+  `repair_nodes` 的预算门禁触发词改为「教学预算检查未通过」，与 `build_nodes`
+  的 fallback 文案逐字一致；`deliver.py` 交付清单去掉教案；`digest_tolerance`
+  与 `check_agent_audit` 去掉教案专用的 generated-by 盖章分支。
+- 执行策略：`require_classroom_plan` 从 `EXECUTION_DEFAULTS` /
+  `LEGACY_EXECUTION_DEFAULTS` / `FROZEN_POLICY_KEYS` 移除——legacy 与
+  faithful_fast 两个变体现在行为一致。`scripts/gen_config.py` 仍**接受**该键但
+  完全忽略（旧工程的 `self/config.yaml` 普遍写着它，`validate()` 拒绝未知键会
+  硬失败，故保留并标注 DEPRECATED）。旧检查点里冻结的该键在读取时按「冻结键
+  过滤」跳过，不需要任何兼容 HALT 逻辑。
+- 文档与回归：`README.md`、`USER_GUIDE.md`、`SKILL.md`、`references/production.md`、
+  `docs/faithful-fast-migration.md` 同步；`test_artifact_routing.py` 重写为
+  PDF 页数与覆盖映射路由（ART-02/ART-03），`test_issue_routing.py`、
+  `test_redteam_verification.py`、`test_faithful_policy.py`、
+  `test_batch_d_frozen.py`、`test_execution_policy.py`、`test_fast_pipeline.py`、
+  `test_coverage_pipe_tolerance.py`、`test_md_table_consumers.py` 同步删改。
+
+### 二、T4 视觉能力可选声明（`agent_dispatch.model_map`）
+
+`agent_dispatch.model_map` 的 T4 路由可显式声明该路由能否读图：
+
+```yaml
+agent_dispatch:
+  model_map:
+    # T4: { provider: <provider>, model: <model>, vision: true }
+```
+
+`vision` / `image_input` 缺省时由宿主模型目录自动判定（判定结果见
+`.pd/host-capabilities.json`）；显式声明用于纠正自动判定——例如自定义网关后面
+的视觉模型，或明确声明某路由**不能**读图。不声明即维持原有行为。
+
+## 3.4.2（2026-11-27）——CA.11.2 实战暴露的工程缺陷修复批（A26–A33 / P1–P8）
+
+本批**全部来自一次真实运行**（`CA_11.2.md` → 双源自学案，run_id
+`20261127-083551-8880`）：从 T1 映射到 T4 交付，主 Agent 被迫做了 5 次人工
+`pdstate recover`、手工重写 2 张返修派发单、手工修补 16 处表格竖线、手工
+改写 138 处切片排版，才把材料送出门。这些「人工救火动作」每一个都对应插件
+的一个可确定性修复点，本批按取证逐条修掉，并各自补了回归测试。
+
+### 一、确定性修补器与数据解析
+
+- **coverage-map 转义竖线（P1）**：`gen_classroom_plan.parse_coverage_map` 用
+  朴素 `line.split("|")[1:-1]` 切单元格，作者在单元格里写 LaTeX 范数
+  `\|a×b\|`、`\|r'(t)\|` 时整行右移——实测 `carrier_qid` 列读出相邻的
+  `delivery_role` 值 `"core"`，`check_budget` 于是报「qid 'core' 未精确匹配，
+  顺序兜底到第 1 道题」并 fail，流水线进 REPLAN 死循环。
+  新增单一解析入口 `_split_row()`（按**未转义**竖线切分：`\|` → 单元格内
+  字面量并规范化为 `‖`(U+2016)，`\\|` 仍是分隔符，首尾边界竖线不产生空
+  单元格），表头与数据行共用；导出公开别名 `split_coverage_row` 供其它脚本
+  复用。`check_budget` 的兜底文案在命中角色词（core/support/task/…）时追加
+  「疑似表格竖线转义导致列错位」定位提示（**判定逻辑不变**，普通拼错不误报）。
+  新增 `scripts/test_coverage_pipe_tolerance.py`（16 例，含事故行逐字段复现）。
+
+### 二、门禁假阳性
+
+- **provenance 手工编辑登记短路（A26）**：`check_provenance._writer_certifies`
+  一旦发现 `.pd/manual-edits.json` 里该节的登记摘要与当前文件不符就
+  `return False`，**压死了真实派发血缘**——此后每次 shuffle 改字节或引擎
+  补丁后，必假阳性 `PROV_WRITER_DIGEST_MISSING`，再生成一张「修不存在的
+  问题」的返修单。实测 CA.11.2 里 sec1/sec2 各被误派一次，白烧返修额度。
+  现在摘要不符只记 `manual_note` 并**继续走派发单血缘**，失败时把两条原因
+  合并进 detail（「…；另：登记已过期，请重新 --register-manual-edit」），
+  运维不再只看到「派发单无证据台账」。`scripts/test_provenance.py` 新增
+  `T10StaleManualEdit`（过期登记 + 真血缘 → 通过；只有过期登记 → 仍报错且
+  提示「重新」；摘要一致 → 仍豁免）。
+
+- **证据「无逃生阀」把引擎补丁一并判死（A34）**：`agent_evidence.evidence_matches`
+  只认「子 Agent 写下的摘要 == 盘面摘要」，CA.11.2 里 Lead 用
+  `patch_artifact.py` 修掉 coverage-map 的竖线后，该产物的派发证据立刻过期
+  → resume 必 `attested_mismatch` HALT，且**这条状态码按设计没有逃生阀**
+  （模块 docstring 自己写着「resume 场景必死」），唯一出路是手工改写派发单
+  重派（本次就是这么救的）。既然 `check_agent_audit` 早已把
+  `.pd/repairs/*.result.json` 认作合法引擎写者（CAS + `expect_count` +
+  事务落盘），证据侧同口径即可：**若证据摘要能沿台账里已落盘的
+  `before→after` 逐跳走到磁盘摘要（同一产物、连续、≤8 跳），视为「子 Agent
+  产物 + 引擎确定性补丁」成立**。手工改写、别处覆写、台账与盘面脱节、
+  `ok=false` 的半成品台账都不背书，抗伪造性不变。新增
+  `load_engine_patch_edges()` / `engine_patch_attests()` 与
+  `TEV_EnginePatchAttest`（6 例：一跳 / 两跳 / 无台账 / 别的产物 / 断链 /
+  跳数上限与失败台账）。
+
+### 三、熔断与恢复通道
+
+- **no-change 真空置后仍 HALT（A27）**：`node_repair_await` 的
+  `void_repair(VOID_NO_CHANGE_TRUE)` 成功退款后仍返回 `stage=HALTED`，逼人工
+  再跑一次 `pdstate recover --action retry_gate`（CA.11.2 连撞两次）。现在
+  退款成功即回 `T3_CHECKS_PENDING` + `PROCEED` 直接重跑门禁，并清空
+  `error_message/halt_payload/pending_dispatch/repair_target`。
+  `test_repair_budget.py` 两例随新契约改写（旧断言 `stage=="HALTED"` 记录的
+  正是缺陷本身）。
+- **悬空返修单撤不掉（A29）**：`recovery.recover()` 的 stage 门只对
+  `retry_gate` + `T4_DELIVERED` 开 ENTER 口子，于是 `REPAIR_LOOP` 阶段发现
+  返修单是假阳性时，唯一出路是「先 resume 让子 Agent 白跑一次 → 撞 no-change
+  熔断 → 再 retry_gate」。新增 `PENDING_STAGES=("REPAIR_LOOP",)` +
+  `PENDING_ACTIONS=("abandon_dispatch","reroute_to")` 例外通道（前提红线：
+  调用者确认没有别的进程在跑同一 thread），台账补 `before_next` 与
+  `reopened_from_pending`，`dropped_dispatch_id` 覆盖三种动作并剥掉 `.json`
+  后缀。`test_recovery.py` 新增三例（含「REPAIR_LOOP 下 retry_gate /
+  relax_budget 仍拒」这一反向保护）。
+
+### 四、派发单可执行性
+
+- **返修指令只有一句话（A28）**：`node_repair_section` / 误路由自纠单的
+  instruction 此前恒为「【定点返修】原因: …。请修改 X.tex 并修复违规项。」，
+  `_collect_report_issues` 又只搬 `code/message`、**不区分条目是否已关闭**，
+  于是给 sec2 的返修单里塞了 4 条属于 sec1 且早已 `fixed` 的验收条目、定位
+  信息全丢。CA.11.2 里两张返修单都得由 Lead 手工重写指令（2729 字符）才能
+  派出去。现在：① `_repair_instruction()` 生成逐条问题（`[CODE] qid message`
+  + `定位/提示：line=…`，>20 条收口「另有 N 条，见 .pd/agent-requests/*.json」）
+  + 五条硬约束（qid 不增删不重排、忠实性、`\ansspace{<高度>}` 独占一行不尾随
+  `\\`、`\fillin` 答案须是选项之一、环境成对闭合、必须实质字节变化）+
+  完工回报格式；② `_collect_report_issues` 剔除 `status ∈ fixed/resolved/
+  closed/…` 的条目，并补 `severity/artifact/scope/detail`；③ `_issue_detail`
+  两类 embedded 层都扫（外层 `evidence.raw` 与再套一层的 `raw.evidence.raw`），
+  否则定位信息会整层丢掉；④ `agent_nodes` 的自纠单复用同一构造器（延迟
+  import 避免与 `repair_nodes` 成环）。新增 `scripts/test_repair_instruction.py`
+  （15 例，含 `node_repair_section` 端到端断言指令可直接执行）。
+  **反向保护**：过滤只按「是否已关闭」，不按「切片不同」整类剔除——占位
+  `test_dispatch_interrupt.TestWP13NoChangeMisroute` 的 w13_e/f/g 正是靠
+  「报告点名了别的切片」这条线索做误路由自纠，整类剔除等于把该机制废掉。
+- **验收条目没有 `message` 键，C2 化后陈述全丢（A32）**：`.pd/acceptance/*.json`
+  的 issue 字段是 `id/qid/part/code/evidence/status/resolution/verified_digest
+  + claim + line`，**压根没有 `message`/`detail`**；而 `issues.normalize_issue`
+  只认这两个键，于是每一条验收问题的 `message` 恒为空——这才是「返修单只有
+  一句话」的另一半病根（A28 让空 message 不再让指令崩掉，A32 让它不再为空）。
+  新增 `_issue_message()` 陈述兜底链：message → detail → claim → summary →
+  title → description → statement → evidence（字符串形态的验收依据）→
+  `artifact:line` 定位；全部缺失才留空。（顺带改善 `locate_section` 的定位
+  能力——它也从 message 里找切片名。）
+
+### 五、模板宏与 LaTeX 双版一致性
+
+- **`\ansspace` 双版语义不一致（P7）**：教师分支
+  `\newcommand{\ansspace}[1]{\par\vspace{0.4ex}}`（含 `\par`）vs 学生分支
+  `{\vspace{#1}}`。切片作者写 `\ansspace{0.6cm}\\`（宏后顺手换行，极自然）时
+  **教师版直接炸** `! LaTeX Error: There's no line here to end.`，学生版却
+  编译通过——CA.11.2 被迫用 `patch_artifact` 改 138 处切片（sec1 46 + sec2 92）。
+  模板改为两版同构：`\par` + `\vspace` + `\@ifnextchar\\` 吞掉尾随 `\\`（含
+  `\\*`），于是 `\ansspace{X}` 与 `\ansspace{X}\\` 在双版下完全等价；补齐
+  `\providecommand` 别名 `\anspace`（单 s）/ `\anssspace`（三 s）/ `\ansace`
+  （旧切片与脚本注释里的真实写法）。实测把 CA.11.2 切片还原成出事写法再编：
+  旧 header 教师版 1 页即报错、新 header 教师 31 页 / 学生 11 页双通过，且与
+  已打补丁的 `\ansspace{X}\par` 切片向后兼容（无需回退该工程补丁）。
+  `scripts/test_templates.py` 补静态契约（10 条，先剥 LaTeX 注释再扫定义体）
+  + 真 xelatex 冒烟（三种写法 × 双版），并把该文件从「pytest 收集不到」
+  （函数名全 `t_*`）修成可被 CI 收集。
+- **门禁侧不认别名拼写（A31）**：模板让四种拼写都能编译后，门禁与统计仍只
+  认 `\ansspace`——同一块答案区换个拼写就被判「零填空」或「不是题目」。
+  `check_pedagogy.RE_STUDENT_BLANK` → `\\(?:fillin|anss+pace|ansace)\b`；
+  `check_dialogue.FORBIDDEN_TOKEN_MACROS` 补三种拼写（并把提示词逐字同步，
+  防 prompt 与门禁漂移的既有断言仍然通过）；`tex2cards` 的 HTML 渲染分支
+  与 `task_struct.RE_TASK_HINT` 同步。
+
+### 六、人工复核通道与 CLI 可用性
+
+- **human-review.json 只能手写（P6）**：`render_smoke.py` 只在日志里提示
+  「请把逐张判定写入 human-review.json」，没有任何生成/落盘通道，于是主
+  Agent 只能自己拼 JSON 交人工断点。新增
+  `--human-review-template`（按 `smoke-manifest.json` 写骨架，已存在则拒绝，
+  `--force` 才覆盖）与 `--record-human-review`（`--judgment FILE=pass|fail`、
+  `--evidence`、`--reviewer`、`--note`）：reviewer 必须是真人署名（命中
+  agent/subagent 指纹即拒）、fail 必须给依据、每张清单图都要判定，落盘前
+  用门禁同口径 `_validate_review` 复检，`tmp + os.replace` 原子写，退出码
+  0=全 pass 已落盘 / 2=fail 已作为证据落盘（断点不放行）/ 1=拒绝写入且盘上
+  文件逐字节不变。新增 `scripts/test_render_smoke_human_cli.py`（22 例）。
+- **`request_ref` 基准不是 cwd（P8）**：`qchain_dispatch` 传
+  `.pd/agent-requests/x.json` 这类相对 ref 时按 cwd 解析，实测解析到
+  `D:\Scripts` 直接失败。`index.js` 新增 `deriveSelfFromRequestRef()`：ref
+  自带工作区前缀就校验后采信，只给文件名则在候选里找「谁真的拥有这张派发
+  单」，**唯一命中才采信**（0 个=无线索、≥2 个=歧义一律不猜）；显式传
+  `self_dir` 时反推强制关闭（绝不跨工作区读 A 写 B）。报错文案补「也可以
+  直接传文件名，会按 ref 反推工作区」。新增 `scripts/test_dispatch_ref_selfderive.mjs`（4 例）。
+- **`pdstate status` 认不出 thread**：`status` 子命令缺 `--thread-id`（其它
+  子命令都有），报 `unrecognized arguments`。补 `--thread-id`（缺省
+  `qchain_session`）与 `--db`，并追加只读检查点摘要（找到报行数、找不到列
+  现有 thread、库缺失/不可读只给人话），一律 `rc=0`、零 traceback。新增
+  `scripts/test_pdstate_status_thread.py`（9 例）。
+
+### 七、依赖图读取（A33，冷视角审计补记）
+
+- **依赖表路径写错 → 拓扑排序从未生效**：
+  `section_batch_nodes.DEPENDENCY_MAP_REL` 硬写 `.pd/dependency-map.md`，
+  而 T1 dependency-planner 的产物白名单（`workflow/contracts.py`、
+  `mapping_nodes.T1_DEPENDENCY`）与现网工程的真实文件都在
+  `<self_dir>/dependency-map.md`（`pdstate.TASK_INPUT_FILES` 也一直按根目录
+  计入冻结输入）。结果 `_parse_dependency_map` 恒返回 `{}`，
+  `_order_pending_sections` 静默回退 `expected_sections` 顺序——**拓扑排序
+  在生产里一次都没跑过**，且不报错、不留痕。同一类错位让
+  `t4_review_batch_nodes._chapter_context_digest` 把依赖图记成 `":missing"`：
+  依赖图变了，跨节验收缓存（chapter-review 升级判定）却不失效。
+  现在统一走 `section_batch_nodes.dependency_map_rel(self_dir)`（根目录优先、
+  `.pd/` 老位置只读兜底），排序与 T4 摘要两条读取点共用它。
+- **同一节点多行登记被后行覆盖（A33b）**：依赖表合法地「一行一条前置」，
+  现网 `dependency-map.md` 里 `sec2` 占 6 行，只有第 4 行是 `sec1`，其余是
+  `PK-0x` 知识卡。旧实现 `deps[node] = found` 让最后一行覆盖全部前文 ⇒
+  即使路径修对了，`sec2 ← sec1` 仍被抹掉。改为并集累积（保序去重）。
+  实测现网文件：修前 `{}`；修后 `{'sec1': [], 'sec2': ['sec1']}`，
+  `_order_pending_sections(['sec2','sec1'])` → `['sec1','sec2']`。
+  新增 `scripts/test_dependency_map_path.py`（7 例：主路径 / 兜底路径 /
+  二选一优先级 / 多行并集 / 拓扑重排 / 摘要对依赖图敏感 / 摘要稳定）。
+
+### 八、门禁与交付的其它同步
+
+- 术语与版本：`package.json` 3.4.1 → 3.4.2；`render_smoke.py` TOOL_VERSION
+  1.2 → 1.3。
+
+### 升级提示
+
+- 已有工程**不需要**回退历史补丁：`\ansspace{X}\par`（旧救火写法）与新模板
+  双版语义等价；`.pd/manual-edits.json` 里的过期登记现在只产生提示，不再
+  阻断血缘——但重新 `--register-manual-edit` 仍是更干净的做法。
+- 表格里写 LaTeX 竖线（范数/绝对值）现在两种写法都安全：`` \|x\| `` 与
+  `‖x‖`；`check_budget` 若仍报「顺序兜底」，提示里会直接点出是否竖线错位。
+- **依赖表开始真正参与调度（A33）**：升级后在途工程首次 resume 时，
+  T4 的章节上下文摘要会因依赖图从 `":missing"` 变成真实摘要而**变更一次**
+  （这是修复本意——依赖图本来就该让跨节验收缓存失效），已完成过的节会按
+  规则重走一次 chapter-review；旧的 `.pd/dependency-map.md` 仍读得到，无需
+  搬文件。
+
 ## 3.4.1（2026-11-22）——映射行单一真源 / 证据容差 / 四组冷视角审计修复批
 
 本批来自 1.4.1 实战（§1.4.1 置换与逆序数）后的三条远期建议 + 对仓库里

@@ -94,7 +94,7 @@ _REASON_GATE_MAP: List[Tuple[str, str, str, str]] = [
     ("对话层预检未通过", "dialogue_gate", "check_dialogue", ".pd/reports/check_dialogue.json"),
     ("产物血缘链断裂", "provenance_gate", "check_provenance", ".pd/reports/check_provenance.json"),
     ("教学预算或题量规划不合规", "budget_gate", "check_budget", ".pd/reports/check_budget.json"),
-    ("教学预算或翻转教案检查未通过", "budget_gate", "check_budget", ".pd/reports/check_budget.json"),
+    ("教学预算检查未通过", "budget_gate", "check_budget", ".pd/reports/check_budget.json"),
     ("双版防泄露检查未通过", "compare_gate", "compare_versions", ".pd/reports/compare.json"),
     ("compare 存在疑似泄露项", "compare_gate", "compare_versions", ".pd/reports/compare.json"),
     ("选择题选项随机打乱未通过", "shuffle_gate", "check_shuffle", ".pd/reports/shuffle_options.json"),
@@ -136,13 +136,84 @@ def _resolve_gate_report(state: ShrinkCoursewareState, reason: str, self_dir: st
     return None, ""
 
 
+def _issue_section(issue: Dict[str, Any]) -> Optional[str]:
+    """尽力判定一条 C2 issue 归属的切片（scope / repair_target / 证据定位）。"""
+    for key in ("repair_target", "scope"):
+        val = str(issue.get(key) or "").strip()
+        if val and val.startswith("sec"):
+            return val
+    loc = str(issue.get("artifact") or "")
+    if loc.startswith("sec") and loc.endswith(".tex"):
+        return loc[:-len(".tex")]
+    try:
+        return issues_mod.locate_section(issue)
+    except Exception:
+        return None
+
+
+def _issue_raw_layers(issue: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """取出 issue 上所有可能带定位字段的原始层（外层在前，嵌套在后）。
+
+    现实里有两种装法：门禁把 line/hint 直接写在 issue 条目顶层（C2 原样保留
+    在 `evidence.raw`），或者条目自己又套一层 `evidence.raw`。只认一种就
+    会把定位信息丢掉——A28 的教训正是「定位信息全丢，子 Agent 只能猜」。
+    """
+    layers: List[Dict[str, Any]] = []
+    evidence = issue.get("evidence")
+    if isinstance(evidence, dict) and isinstance(evidence.get("raw"), dict):
+        outer = evidence["raw"]
+        layers.append(outer)
+        nested = outer.get("evidence")
+        if isinstance(nested, dict) and isinstance(nested.get("raw"), dict):
+            layers.append(nested["raw"])
+    return layers
+
+
+def _issue_detail(issue: Dict[str, Any]) -> str:
+    """从 evidence.raw 里提炼位置/提示（报告字段名各门禁不统一，尽力而为）。"""
+    layers = _issue_raw_layers(issue)
+    bits: List[str] = []
+    for key in ("line", "lineno", "loc", "where", "anchor"):
+        for raw in layers:
+            val = raw.get(key)
+            if val not in (None, "", []):
+                bits.append(f"{key}={val}")
+                break
+        if bits:
+            break
+    for key in ("hint", "fix", "suggestion", "advice", "evidence"):
+        found = None
+        for raw in layers:
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                found = val.strip()[:160]
+                break
+        if found:
+            bits.append(f"{key}: {found}")
+            break
+    if not bits and str(issue.get("qid") or ""):
+        bits.append(f"qid={issue['qid']}")
+    return "；".join(bits)
+
+
 def _collect_report_issues(state: ShrinkCoursewareState, reason: str,
-                           self_dir: str) -> List[Dict[str, Any]]:
+                           self_dir: str,
+                           target_scope: Optional[str] = None
+                           ) -> List[Dict[str, Any]]:
     """失败门禁报告 → 返修单 context.report_issues（≤50 条，best-effort）。
 
-    条目形状 ``{code, message, qid?, scope?}``——与 issues.normalize_report
-    的 C2 issue 对齐，只留定位/复核所需字段。报告缺失/解析失败一律返回 []：
-    上下文增强绝不能阻断返修派发本身（空表在 run_dispatch 维持原 HALT）。
+    条目形状 ``{code, message, qid?, scope?, severity?, detail?}``——与
+    issues.normalize_report 的 C2 issue 对齐，只留定位/复核所需字段。报告缺失/
+    解析失败一律返回 []：上下文增强绝不能阻断返修派发本身（空表在 run_dispatch
+    维持原 HALT）。
+
+    A28（2026-11-27 修复）：旧实现只搬 code/message 两字段，且**不按目标切片
+    过滤**，于是给 sec2 的返修单里塞了 4 条属于 sec1（早已 fixed）的条目、
+    定位信息全丢——子 Agent 只能靠猜。事故：CA_11.2 运行里 sec2 返修单必须
+    由 Lead 手工重写指令才能用（2729 字符）。现在：① 剔除**已关闭/已修复**
+    的条目（status ∈ fixed/resolved/closed/…，与切片无关——按切片整类剔除会
+    毁掉 WP-13 的误路由自纠线索，见 test_w13_e/f/g）；② 带上 severity /
+    artifact / evidence 提炼出的位置与提示，让返修指令可执行。
     """
     try:
         report, gate_name = _resolve_gate_report(state, reason, self_dir)
@@ -155,6 +226,13 @@ def _collect_report_issues(state: ShrinkCoursewareState, reason: str,
     for issue in c2:
         if not isinstance(issue, dict):
             continue
+        if _issue_status(issue) in _CLOSED_ISSUE_STATUSES:
+            # 已修复/已关闭条目不该跟着新返修单走（CA.11.2 事故：给 sec2 的
+            # 返修单里塞了 4 条 sec1 早已 fixed 的验收条目）。
+            # 注意：**不能**改��按「切片不同」整类剔除——WP-13 的误路由自纠
+            # （test_w13_e/f/g）正是靠「报告点名了别的切片」这条线索，剔掉就等于
+            # 把误路由检测废了。这里只按**状态**判定是否还活着。
+            continue
         entry: Dict[str, Any] = {
             "code": str(issue.get("code") or ""),
             "message": str(issue.get("message") or ""),
@@ -163,10 +241,91 @@ def _collect_report_issues(state: ShrinkCoursewareState, reason: str,
             entry["qid"] = str(issue["qid"])
         if issue.get("scope"):
             entry["scope"] = str(issue["scope"])
+        elif _issue_section(issue):
+            # 报告没写 scope 但能从 artifact/repair_target 反推 → 补上，便于
+            # 子 Agent 判断这条是否与自己有关（target_scope 只做兜底标注，
+            # 不再用于整类剔除，见 A28 的二次校准）。
+            entry["scope"] = str(_issue_section(issue))
+        if issue.get("severity"):
+            entry["severity"] = str(issue["severity"])
+        if issue.get("artifact"):
+            entry["artifact"] = str(issue["artifact"])
+        detail = _issue_detail(issue)
+        if detail:
+            entry["detail"] = detail
         out.append(entry)
         if len(out) >= _REPORT_ISSUES_CAP:
             break
     return out
+
+
+#: 已经关闭/已修复的 issue 状态词（大小写无关）。这类条目不该再进返修单。
+_CLOSED_ISSUE_STATUSES = frozenset(
+    ("fixed", "resolved", "closed", "verified", "done", "superseded",
+     "ignored", "wontfix"))
+
+
+def _issue_status(issue: Dict[str, Any]) -> str:
+    """issue 的当前状态（小写）；取不到返回空串（= 视作还活着）。"""
+    for raw in _issue_raw_layers(issue):
+        val = raw.get("status")
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    val = issue.get("status")
+    if isinstance(val, str) and val.strip():
+        return val.strip().lower()
+    return ""
+
+
+#: 返修指令里逐条展开的问题上限（再多也不利于子 Agent 执行；其余以
+#: 「另有 N 条，见 .pd/agent-requests/<id>.json 的 report_issues」收口）。
+_INSTRUCTION_ISSUES = 20
+
+
+def _repair_instruction(tex_filename: str, target_sec: str, reason: str,
+                        report_issues: Optional[List[Dict[str, Any]]] = None
+                        ) -> str:
+    """返修派发单的可执行指令（A28：从一句话升级为逐条 + 硬约束 + 自检）。
+
+    设计取舍：指令里只放**门禁已经证明存在**的问题，不给返修者自由发挥空间；
+    约束项固定为本次运行踩过的坑（忠实性、`\\ansspace` 独占一行、`\\fillin`
+    三参互斥、环境配平、qid 不重排、产物摘要必须变化）。
+    """
+    issues = [i for i in (report_issues or []) if isinstance(i, dict)]
+    head = [
+        f"【定点返修】目标文件：{tex_filename}（只改这一个文件，别动其它产物）",
+        f"目标切片：{target_sec}",
+        f"失败门禁原因：{reason or '门禁未通过'}",
+    ]
+    body: List[str] = []
+    if issues:
+        body.append(f"需要逐条修复的 {len(issues)} 条问题（门禁报告原文）：")
+        for idx, issue in enumerate(issues[:_INSTRUCTION_ISSUES], 1):
+            tag = issue.get("code") or "ISSUE"
+            qid = f" {issue['qid']}" if issue.get("qid") else ""
+            msg = str(issue.get("message") or "").strip() or \
+                f"（报告未给出 message，请按 {tag} 的语义自查该文件）"
+            body.append(f"{idx}. [{tag}]{qid} {msg[:400]}")
+            if issue.get("detail"):
+                body.append(f"   定位/提示：{issue['detail']}")
+        extra = len(issues) - _INSTRUCTION_ISSUES
+        if extra > 0:
+            body.append(f"（另有 {extra} 条同类问题未展开，见派发单 context.report_issues）")
+    else:
+        body.append(
+            "门禁未给出结构化问题清单：请按失败门禁的类别逐项自查该文件，"
+            "只修正实质内容，不要为了“看起来变了”而改写措辞或标点。")
+    body.extend([
+        "硬约束（违反任何一条都算没修好）：",
+        "1. 只改目标文件；题号锚点 `% qid:` 一律保持原序、不增不删（本切片题目数固定）。",
+        "2. 忠实性：不得引入原稿没有的知识点/公式/例题；内容缺口只能回原稿补。",
+        "3. 答题留白用 `\\ansspace{<高度>}` **独占一行**（不要尾随 `\\\\`）；"
+        "填空用 `\\fillin[答案]{宽度}[干扰1/干扰2/干扰3]`，答案必须是选项之一。",
+        "4. solution / teacherNote / microknowledge / probchain 等环境必须成对闭合。",
+        "5. 修完必须有实质字节变化（不改文件会被判 no-change 并直接熔断这条回路）。",
+        "完工回报：逐条说明「问题 → 你改了哪一行 → 为什么这算修好」，并给出自查命令输出。",
+    ])
+    return "\n".join(head + [""] + body)
 
 
 def _misroute_inheritance(state: ShrinkCoursewareState,
@@ -295,7 +454,8 @@ def node_repair_section(state: ShrinkCoursewareState) -> Dict[str, Any]:
     # WP-13：失败门禁的 issue 摘要随单携带（run_dispatch 的 no-change 分歧器
     # 据此判「误路由 vs 真没修好」）；报告缺失/解析失败 → 空表 → 原 HALT 语义不变。
     req_context: Dict[str, Any] = {"repair_reason": reason, "target_section": target_sec}
-    report_issues = _collect_report_issues(state, reason, self_dir)
+    report_issues = _collect_report_issues(state, reason, self_dir,
+                                           target_scope=target_sec)
     if report_issues:
         req_context["report_issues"] = report_issues
     # WP-13 回环封口：同目标曾被自纠改派过 → 新单继承单次自纠标记。
@@ -308,7 +468,11 @@ def node_repair_section(state: ShrinkCoursewareState) -> Dict[str, Any]:
         role=f"{target_sec} 返修专员",
         prompt_file="subagent_prompt.md",
         artifacts=[tex_filename],
-        instruction=f"【定点返修】原因: {reason}。请修改 {tex_filename} 并修复违规项。",
+        # A28：一句话指令 → 逐条问题 + 硬约束 + 自检要求。旧指令只写
+        # 「请修改 X.tex 并修复违规项」，子 Agent 必须自己翻 .pd 报告猜问题，
+        # 实际运行中每次都要 Lead 手工重写指令才能派出去。
+        instruction=_repair_instruction(tex_filename, target_sec, reason,
+                                        report_issues),
         command=f"python scripts/pdstate.py self/ submit {target_sec}",
         context=req_context,
         scope=target_sec
@@ -545,8 +709,28 @@ def node_repair_await(state: ShrinkCoursewareState) -> Dict[str, Any]:
                     state, req["dispatch_id"], repair_budget.VOID_NO_CHANGE_TRUE)
                 if _void["action"] == "voided":
                     res.update(_void["patch"])
+                    # A27（2026-11-27 修复）：真空置 + 退款成功 = “没有可修的
+                    # 问题”，不是“返修失败”。旧实现在这里仍把 stage 留在
+                    # HALTED，逼运维再跑一次 `pdstate.py recover --action
+                    # retry_gate` 才能继续（CA_11.2 运行里连撞两次，第二次还
+                    # 因为 recover 只认 HALTED 而必须先制造 no-change HALT 才
+                    # 能过）。退款已把额度全额还回去，这里直接把图拨回门禁重跑：
+                    # 若问题真实存在，门禁会再次 FAIL 并重新走 plan_repair
+                    # （带着新证据、新额度），这条捷径绝不会掩盖任何东西。
+                    res.update({
+                        "stage": "T3_CHECKS_PENDING",
+                        "routing_action": "PROCEED",
+                        "error_message": None,
+                        "halt_payload": None,
+                        "pending_dispatch": None,
+                        "repair_target": None,
+                        "repair_halt": None,
+                    })
                     res["history"] = list(res.get("history") or []) + [
                         f"Repair: 派发 {req['dispatch_id']} 判定真空置"
                         f"（无问题可修），返修预留已作废退款"
-                        f" void({repair_budget.VOID_NO_CHANGE_TRUE})"]
+                        f" void({repair_budget.VOID_NO_CHANGE_TRUE})",
+                        "Repair: 真空置已退款 → 直接重跑门禁"
+                        "（T3_CHECKS_PENDING），不再要求人工 retry_gate",
+                    ]
     return res

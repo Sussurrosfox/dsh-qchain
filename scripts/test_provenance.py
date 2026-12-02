@@ -342,5 +342,60 @@ class T09CliContract(unittest.TestCase):
                             for e in report["errors"]))
 
 
+class T10StaleManualEdit(unittest.TestCase):
+    """A26（2026-11-27 修复）：过期的手工编辑登记不得短路真实派发血缘。
+
+    事故现场（CA_11.2）：流水线自身的确定性强补丁 / shuffle_options 改写
+    sec*.tex 后，早先 --register-manual-edit 的摘要必然过期。旧实现见摘要不符
+    直接 return False，等于让一条过期登记永久压死「证据台账认证当前内容」的
+    真实血缘链 → 每次改动都假阳性 PROV_WRITER_DIGEST_MISSING，白派内容返修。
+    """
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="qct_prov_")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.self_dir = make_project(self.d)
+
+    def _stale_manual_edit(self, sec, digest="0" * 64):
+        _write(os.path.join(self.self_dir, ".pd", "manual-edits.json"),
+               json.dumps({"schema_version": 1, "edits": [{
+                   "section": sec, "digest": digest,
+                   "reason": "引擎确定性强补丁（旧登记，已被后续改动顶掉）",
+                   "edited_by": "patch_artifact.py"}]},
+                   ensure_ascii=False, indent=2))
+
+    def test_stale_manual_edit_falls_back_to_dispatch_lineage(self):
+        """过期登记 + 证据台账认证当前内容 → 必须通过（不再假阳性）。"""
+        self._stale_manual_edit("sec1")
+        result = check_provenance.check_provenance_project(self.self_dir)
+        self.assertEqual(codes(result), [],
+                         "过期登记不得压死真实血缘链: %s"
+                         % json.dumps(result.get("errors"), ensure_ascii=False))
+        self.assertIn("sec1", result["checked"]["certified"])
+        self.assertNotIn("sec1", result["checked"]["manual"],
+                         "本次认证来自派发血缘，不是手工编辑豁免")
+
+    def test_stale_manual_edit_alone_still_blocks_with_reason(self):
+        """只有过期登记、没有可认证血缘 → 仍然阻断，且 detail 点名要重登记。"""
+        self._stale_manual_edit("sec1")
+        os.remove(os.path.join(self.self_dir, ".pd", "agent-calls",
+                               "dsp-T2_SEC1-TEST01.json"))
+        result = check_provenance.check_provenance_project(self.self_dir)
+        self.assertIn("PROV_WRITER_DIGEST_MISSING", codes(result))
+        detail = [e["detail"] for e in result["errors"]
+                  if e["code"] == "PROV_WRITER_DIGEST_MISSING"][0]
+        self.assertIn("重新", detail, "detail 要指点运维重登记，而非泛化文案")
+
+    def test_fresh_manual_edit_still_exempts(self):
+        """A21 原承诺不变：摘要与当前字节一致的登记继续免派发血缘。"""
+        sec_path = os.path.join(self.self_dir, "sec1.tex")
+        self._stale_manual_edit("sec1", sha256_file(sec_path))
+        os.remove(os.path.join(self.self_dir, ".pd", "agent-calls",
+                               "dsp-T2_SEC1-TEST01.json"))
+        result = check_provenance.check_provenance_project(self.self_dir)
+        self.assertEqual(codes(result), [])
+        self.assertIn("sec1", result["checked"]["manual"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

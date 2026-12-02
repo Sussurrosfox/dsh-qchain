@@ -201,7 +201,7 @@ REQUIRED_OUTPUTS: dialogue-brief, dialogue-script, TeX diff（候选切片）, d
 
 对话写作硬规则（违反即退回）：
 1. `\section*` 之后、首个实质题/定义之前放置且仅放置一个 `sectiondialogue`（sectiondialogue 严格 4-6 句）；首个入口题的 exampledialogue 放在 `\begin{probchain}` 之前，并以注释 `% dialogue: qid=<ENTRY_QID>` 绑定（exampledialogue 严格 3-4 句）。
-2. 台词一律 `\speaker{角色}{台词}`，一句一个数学动作；会泄露答案的句子必须放入 `\dlgteacher{...}`；对话块内禁止 solution/teacherNote/`\fillin`/`\ansspace`。
+2. 台词一律 `\speaker{角色}{台词}`，一句一个数学动作；会泄露答案的句子必须放入 `\dlgteacher{...}`；对话块内禁止 solution/teacherNote/`\fillin`/`\ansspace`（及其等价拼写 `\anspace`、`\anssspace`、`\ansace`——模板已用 `\providecommand` 让它们都能编译，门禁同样认）。
 3. 对话块末句必须是【设问句】或【指向计算检验的行动句】，以 `？`、`?`、`！`、`!` 结尾；若末句出现断言标志词（"由此可见"、"必然成立"、"所以答案是"、"显然等于"），视为违反悬置原则，判定失败。
 4. 对话只能使用此前已定义的对象；需要新符号时先按现有规则插入最小 microknowledge。`proofstrategy` 方向性语言可出现，但不得提前写出待填答案；证明支架按方法新颖程度配置，策略段与分步题干不重复交代同一完整路线。
 5. 每个 dialogue 块中必须包含至少 2 处认知冲突触发词（词表：凭什么、难道、为何、矛盾、不对、偏偏、并非、未必、破绽、疑问），缺乏冲突词说明对话沦为平铺直叙。
@@ -221,7 +221,7 @@ T2 语义审读收尾时主控会对每节跑作用域对话预检（`python scr
 认知冲突词表（每个 dialogue 块至少 2 处命中）：
   凭什么、难道、为何、矛盾、不对、偏偏、并非、未必、破绽、疑问
 对话块内禁用宏（答案性内容只能放入 \dlgteacher{...}，教师版专属）：
-  \begin{solution}、\begin{teacherNote}、\fillin、\ansspace
+  \begin{solution}、\begin{teacherNote}、\fillin、\ansspace、\anspace、\anssspace、\ansace
 放置与绑定：
   sectiondialogue —— \section* 之后、首个实质环境（probchain/microknowledge/knowledgebox）之前，有且仅有一个
   exampledialogue —— 以 `% dialogue: qid=<ENTRY_QID>` 注释绑定，置于被绑定入口题的 \begin{probchain} 之前；qid 全章唯一

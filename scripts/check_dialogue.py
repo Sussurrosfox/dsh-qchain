@@ -101,8 +101,12 @@ DIALOGUE_ENVS = ("sectiondialogue", "exampledialogue")
 # WP-6：宏名以元组为唯一真源（begin 环境宏 / 独立 token 宏分开列），
 # regex 由元组 join 生成——prompt 烘焙与 test_dialogue_preflight 防漂移
 # 断言都从这里逐字取词（对齐 _SUSPENSION_WORDS 的 A18-3 模式）。
+# A31（2026-11-27）：\ansspace 的手误拼写 \anspace / \anssspace 与简写
+#   \ansace 现在都已在 header.tex 里 \providecommand 到权威宏（P7），
+#   LaTeX 侧一律能编译——门禁若不跟着认，同一块答案区换个拼写就漏检。
 FORBIDDEN_BEGIN_MACROS = ("solution", "teacherNote")
-FORBIDDEN_TOKEN_MACROS = ("fillin", "ansspace")
+FORBIDDEN_TOKEN_MACROS = ("fillin", "ansspace", "anspace", "anssspace",
+                          "ansace")
 FORBIDDEN_IN_DLG = re.compile(
     r"\\begin\{(?:%s)\}|\\(?:%s)\b"
     % ("|".join(FORBIDDEN_BEGIN_MACROS), "|".join(FORBIDDEN_TOKEN_MACROS)))

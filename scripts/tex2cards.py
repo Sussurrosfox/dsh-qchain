@@ -614,8 +614,9 @@ def inline_to_html(text, ctx):
                 i, slot_html = _convert_fillin(text, i, ctx)
                 out.append(slot_html)
                 continue
-            if name in ("ansspace", "anspace"):
-                # 答题留白：模板与切片两种拼写（双 s / 单 s）都接受。
+            if name in ("ansspace", "anspace", "anssspace", "ansace"):
+                # 答题留白：模板与切片四种拼写（双 s / 单 s / 三 s / ansace）
+                # 都接受（A31：header.tex 已把后三种 \providecommand 到权威宏）。
                 # header.tex 定义双 s \ansspace，另以 \providecommand 提供
                 # 单 s \anspace 别名（LaTeX 侧两写法等价）；HTML 侧历史上
                 # 只认双 s，单 s 写法会落入未知宏兜底、以源码文本呈现。

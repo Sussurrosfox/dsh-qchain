@@ -58,6 +58,29 @@ import evidence  # noqa: E402（scripts/ 已在 sys.path）
 # 必然口径分叉（说明行过得了 F2 却被 F3 判坏；装饰写法两边同时静默放过）。
 from workflow import source_map  # noqa: E402
 
+#: A30：Markdown 表格行的切分口径只有一份真源（scripts/md_table.py）。
+#: 惰性导入 + 记忆化：既不做模块级硬依赖，也避免每行都走一次 import 逻辑。
+_MD_SPLIT_ROW = None
+
+
+def _md_split_row():
+    """取用唯一竖线切分入口 ``md_table.split_row``（惰性导入，语义见该模块）。
+
+    A30 背景：单元格内写 LaTeX 范数 ``\\|a×b\\|`` 时，朴素的 ``.split("|")``
+    会把竖线当列分隔符、整行右移一格，于是 source_ids/action 列被读成相邻列的
+    内容（本次事故：carrier_qid 读到 delivery_role "core"）。统一走该入口后
+    ``\\|`` 规范化成单元格内 ``‖``(U+2016)，已写成 ``‖`` 的产物同样兼容。
+    """
+    global _MD_SPLIT_ROW
+    if _MD_SPLIT_ROW is None:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        from md_table import split_row as _split  # noqa: E402（scripts/ 在 sys.path）
+
+        _MD_SPLIT_ROW = _split
+    return _MD_SPLIT_ROW
+
+
 TOOL_NAME = "check_fidelity.py"
 TOOL_VERSION = "1.2"
 
@@ -240,7 +263,8 @@ def parse_coverage_map(self_dir):
     header_idx, header = None, None
     for i, line in enumerate(lines):
         if line.strip().startswith("|") and "|" in line.strip()[1:]:
-            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            # A30：走唯一切分入口（单元格内的转义竖线 ``\|`` → ``‖``）
+            cells = _md_split_row()(line)
             norm = [_norm_header(c) for c in cells]
             if any("source" in n and "id" in n for n in norm) and \
                     any(n in ("action", "动作") for n in norm):
@@ -268,7 +292,8 @@ def parse_coverage_map(self_dir):
         if not s.startswith("|"):
             break  # 主表到此结束：文件后部还有载体题表/对话承接表等独立表格
         lineno = header_idx + 3 + offset  # 1-based 行号
-        cells = [c.strip() for c in s.strip("|").split("|")]
+        # A30：走唯一切分入口（单元格内的转义竖线 ``\|`` → ``‖``）
+        cells = _md_split_row()(s)
         if len(cells) <= max(src_col, act_col):
             bad_rows.append("第 %d 行只有 %d 个单元格（表头 %d 列）"
                             % (lineno, len(cells), ncol))
@@ -277,6 +302,9 @@ def parse_coverage_map(self_dir):
             # N0：多出来的单元格以前被静默容忍 → 列错位 → 把 reason/action 读错，
             # 再触发一次假的 FIDELITY_NOVELTY_UNAPPROVED，最后被兜底成 T1 全链重跑。
             # 现在如实报格式问题并跳过该行，绝不在错位的单元格上做判定。
+            # 注：单元格内的转义竖线（``\|a×b\|``）已由 md_table.split_row 解析成
+            # ``‖``，不会落到这条；这里只在**真**格式错误（作者写了裸 ``|`` 或
+            # 表头/数据行列数本就不同）时触发。
             bad_rows.append("第 %d 行有 %d 个单元格，多于表头 %d 列（多半是单元格内"
                             "未转义的竖线 |）" % (lineno, len(cells), ncol))
             continue

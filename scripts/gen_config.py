@@ -103,6 +103,10 @@ FIELDS = {
     "execution_profile": ("enum", ("legacy", "faithful_fast")),
     "pedagogy_policy": ("enum", ("advisory", "strict")),
     "budget_policy": ("enum", ("advisory", "strict")),
+    # DEPRECATED（3.5.0 起）：课堂教案（classroom-plan）组件已删除。本键仍被
+    # 接受但完全忽略——validate() 会把未知键当配置错误，而既有 self/config.yaml
+    # 里普遍写着 require_classroom_plan，删掉本行会让这些工程硬失败。
+    # 保留期为兼容老工程的 config.yaml；新工程不必再写，写了也不生效。
     "require_classroom_plan": ("bool", None),
     "writer_batch_max_sections": ("int", None),
     "writer_batch_max_source_chars": ("int", None),

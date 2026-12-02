@@ -38,6 +38,17 @@ def snapshot(root: str, rel_paths: List[str]) -> Dict[str, Optional[str]]:
     return out
 
 
+def _repair_instruction_for(artifact: str, target_sec: str, reason: str,
+                            report_issues: Optional[List[Dict[str, Any]]]
+                            ) -> str:
+    """误路由自纠单复用 repair_nodes 的返修指令构造（A28）。
+
+    延迟导入：``repair_nodes`` 在模块级 import 本模块，顶层互相 import 会成环。
+    """
+    from .repair_nodes import _repair_instruction  # 局部导入：见上
+    return _repair_instruction(artifact, target_sec, reason, report_issues)
+
+
 def _safe_join(root: str, rel: str) -> Optional[str]:
     if not rel or rel.startswith("/") or rel.startswith("\\"):
         return None
@@ -441,7 +452,8 @@ def _no_change_misroute(state: ShrinkCoursewareState, request: Dict[str, Any],
         role=f"{new_target} 返修专员",
         prompt_file="subagent_prompt.md",
         artifacts=[new_artifact],
-        instruction=f"【定点返修】原因: {reason}。请修改 {new_artifact} 并修复违规项。",
+        instruction=_repair_instruction_for(new_artifact, new_target, reason,
+                                            report_issues),
         command=f"python scripts/pdstate.py self/ submit {new_target}",
         context={
             "repair_reason": reason,
